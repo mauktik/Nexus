@@ -15,6 +15,8 @@
 package buildsys
 
 import (
+	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -27,6 +29,9 @@ import (
 const (
 	nginxDockerCheck   = "test/live/nginx-docker-check.sh"
 	nginxDockerLiveDoc = "docs/verification/nginx-docker-live.md"
+	// nginxDockerEvidence globs every file the feature commits as evidence
+	// (test-strategy.md, CI Integration). TC-99 scans all of them.
+	nginxDockerEvidence = "docs/verification/nginx-docker-*"
 )
 
 // ndDocRanges are the IPv4 ranges a public file may name (CON-1): loopback,
@@ -38,10 +43,13 @@ var (
 	ndIPv6RE = regexp.MustCompile(`(?i)\b[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}\b`)
 	// A name with a public or LAN-style top-level domain.
 	ndHostRE = regexp.MustCompile(`(?i)\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|lan|local|home|internal|arpa|localdomain)\b`)
+	// A macOS home directory; only the placeholder devuser may appear.
+	ndUsersRE = regexp.MustCompile(`/Users/([A-Za-z0-9._-]+)`)
 )
 
 // ndScanSensitive fails the test for any IP literal outside the CON-1
-// ranges and any hostname that is not example.com or a subdomain of it.
+// ranges, any hostname that is not example.com or a subdomain of it, and any
+// macOS home directory other than the devuser placeholder.
 func ndScanSensitive(t *testing.T, where, text string) {
 	t.Helper()
 	var nets []*net.IPNet
@@ -81,6 +89,38 @@ func ndScanSensitive(t *testing.T, where, text string) {
 			t.Errorf("%s names the host %s (CON-1: example.com only)", where, m)
 		}
 	}
+	for _, m := range ndUsersRE.FindAllStringSubmatch(text, -1) {
+		if m[1] != "devuser" {
+			t.Errorf("%s names the home directory %s (CON-1: /Users/devuser only)", where, m[0])
+		}
+	}
+}
+
+// ndEvidenceFiles returns every regular file under nginxDockerEvidence,
+// relative to root. Before the WIs that commit evidence it returns none.
+func ndEvidenceFiles(t *testing.T, root string) []string {
+	t.Helper()
+	tops, err := filepath.Glob(filepath.Join(root, filepath.FromSlash(nginxDockerEvidence)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	for _, top := range tops {
+		err := filepath.WalkDir(top, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.Type().IsRegular() {
+				rel, _ := filepath.Rel(root, p)
+				files = append(files, filepath.ToSlash(rel))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", top, err)
+		}
+	}
+	return files
 }
 
 // nginx-docker-runtime TC-61: docs/nginx.md documents running nginx in Docker
@@ -290,6 +330,15 @@ func TestNginxDockerCheckScriptLints(t *testing.T) {
 		t.Logf("shellcheck not on PATH: lint of %s skipped", nginxDockerCheck)
 	}
 	ndScanSensitive(t, nginxDockerCheck, text)
+	// Every committed evidence file: the live page and transcript, the T1
+	// page and logs, and the harness logs including nginx-root.log.
+	for _, rel := range ndEvidenceFiles(t, root) {
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		ndScanSensitive(t, rel, string(b))
+	}
 }
 
 // nginx-docker-runtime TC-100: The live script without --yes only plans, and changes nothing
@@ -325,36 +374,197 @@ func TestNginxDockerCheckTokenHandling(t *testing.T) {
 	//     sha256 of its stdin, which equals sha256 of the token).
 }
 
+// ndIdentityLabels are the "Run identity" lines of the live page
+// (test-cases.md TC-102, filled by TC-L0 and TC-L7).
+var ndIdentityLabels = []string{
+	"nexusd version", "nexusd commit", "PR head", "installed binary sha256",
+	"release binary sha256", "kernel", "Engine version", "image digest",
+}
+
+var (
+	ndStatusRE  = regexp.MustCompile("(?m)^\\*\\*Status: `([a-z-]+)`")
+	ndHex40RE   = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	ndHex64RE   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	ndTagRE     = regexp.MustCompile(`^v\d+\.\d+\.\d+(-rc\d+)?$`)
+	ndKernelRE  = regexp.MustCompile(`^(\d+)\.(\d+)`)
+	ndDigestRE  = regexp.MustCompile(`^nginx@sha256:[0-9a-f]{64}$`)
+	ndNFR5Items = 6
+)
+
+// ndField returns the value of the first "- <label>: <value>" line in text.
+func ndField(text, label string) (string, bool) {
+	m := regexp.MustCompile(`(?m)^- ` + regexp.QuoteMeta(label) + `:[ \t]*(.*?)[ \t]*$`).FindStringSubmatch(text)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// ndLivePageProblems is the TC-102 gate. It returns every reason the page
+// is malformed, or, when it says passed, every reason the evidence does not
+// bind to the shipped binary or does not pass. An empty result accepts it.
+func ndLivePageProblems(doc string) []string {
+	var p []string
+	add := func(f string, a ...any) { p = append(p, fmt.Sprintf(f, a...)) }
+
+	status := ""
+	if m := ndStatusRE.FindStringSubmatch(doc); m == nil {
+		add("no **Status: `...`** line")
+	} else if status = m[1]; status != "pending-live-gate" && status != "passed" {
+		add("status %q, want pending-live-gate or passed", status)
+	}
+	id := section(doc, "Run identity")
+	if id == "" {
+		add(`no "Run identity" section`)
+	}
+	vals := map[string]string{}
+	for _, l := range ndIdentityLabels {
+		v, ok := ndField(id, l)
+		if !ok {
+			add("Run identity has no %q line", l)
+			continue
+		}
+		vals[l] = v
+	}
+	verdicts := map[int]string{}
+	for i := 1; i <= ndNFR5Items; i++ {
+		item := section(doc, fmt.Sprintf("NFR-5 item %d", i))
+		if item == "" {
+			add("no NFR-5 item %d checklist heading", i)
+			continue
+		}
+		for _, f := range []string{"expected", "observed", "verdict"} {
+			v, ok := ndField(item, f)
+			if !ok {
+				add("NFR-5 item %d has no %q line", i, f)
+				continue
+			}
+			if f == "verdict" {
+				verdicts[i] = v
+			}
+		}
+	}
+	if status != "passed" {
+		return p
+	}
+
+	if n := strings.Count(doc, "______"); n > 0 {
+		add("says passed but %d slot(s) are still blank", n)
+	}
+	for i := 1; i <= ndNFR5Items; i++ {
+		if v, ok := verdicts[i]; ok && v != "pass" {
+			add("says passed but NFR-5 item %d verdict is %q", i, v)
+		}
+	}
+	c, h := vals["nexusd commit"], vals["PR head"]
+	switch {
+	case !ndHex40RE.MatchString(c) || !ndHex40RE.MatchString(h):
+		add("nexusd commit %q and PR head %q must both be 40 lowercase hex digits", c, h)
+	case c != h:
+		add("nexusd commit %s is not the PR head %s: the run did not exercise the code the PR merges", c, h)
+	}
+	is, rs := vals["installed binary sha256"], vals["release binary sha256"]
+	switch {
+	case !ndHex64RE.MatchString(is) || !ndHex64RE.MatchString(rs):
+		add("installed binary sha256 %q and release binary sha256 %q must both be 64 lowercase hex digits", is, rs)
+	case is != rs:
+		add("installed binary sha256 %s is not the release binary sha256 %s: the run did not exercise the shipped binary", is, rs)
+	}
+	if v := vals["nexusd version"]; !ndTagRE.MatchString(v) {
+		add("nexusd version %q is not exactly a release tag (v<major>.<minor>.<patch>[-rc<n>])", v)
+	}
+	if m := ndKernelRE.FindStringSubmatch(vals["kernel"]); m == nil {
+		add("kernel %q is not a kernel release", vals["kernel"])
+	} else {
+		var maj, minor int
+		fmt.Sscan(m[1], &maj)
+		fmt.Sscan(m[2], &minor)
+		if maj < 5 || maj == 5 && minor < 3 {
+			add("kernel %s is older than 5.3 (A-31)", vals["kernel"])
+		}
+	}
+	if v := vals["image digest"]; !ndDigestRE.MatchString(v) {
+		add("image digest %q is not nginx@sha256:<64 hex>", v)
+	}
+	return p
+}
+
+// ndGoodLivePage is a synthetic passed page that the gate accepts. Its
+// values are placeholders, never real evidence.
+func ndGoodLivePage() string {
+	var b strings.Builder
+	b.WriteString("# nginx in Docker: live verification\n\n**Status: `passed`**\n\n## Run identity\n\n")
+	commit := strings.Repeat("a1", 20)
+	sum := strings.Repeat("b2", 32)
+	for _, kv := range [][2]string{
+		{"nexusd version", "v0.2.0-rc1"}, {"nexusd commit", commit}, {"PR head", commit},
+		{"installed binary sha256", sum}, {"release binary sha256", sum},
+		{"kernel", "6.1.0-18-amd64"}, {"Engine version", "27.3.1"},
+		{"image digest", "nginx@sha256:" + strings.Repeat("c3", 32)},
+	} {
+		fmt.Fprintf(&b, "- %s: %s\n", kv[0], kv[1])
+	}
+	b.WriteString("\n## Checklist\n\n")
+	for i := 1; i <= ndNFR5Items; i++ {
+		fmt.Fprintf(&b, "### NFR-5 item %d\n\n- expected: e%d\n- observed: e%d\n- verdict: pass\n\n", i, i, i)
+	}
+	return b.String()
+}
+
 // nginx-docker-runtime TC-102: The live verification page has its structure and cannot claim a pass
-// with blank slots
+// unless the evidence is bound to the shipped binary and every verdict passes
 // Owner WI 6.2. Type: unit. Requirements: NFR-5, CON-1, FR-16.
 func TestNginxDockerLiveDoc(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-102 (WI 6.2)")
 
-	doc := readDoc(t, nginxDockerLiveDoc)
-	m := regexp.MustCompile("(?m)^\\*\\*Status: `([a-z-]+)`").FindStringSubmatch(doc)
-	if m == nil {
-		t.Fatalf("%s has no **Status: `...`** line", nginxDockerLiveDoc)
+	// Step 1 and 2: the gate rejects each defect and accepts the good page.
+	good := ndGoodLivePage()
+	if p := ndLivePageProblems(good); len(p) != 0 {
+		t.Fatalf("the gate rejects the good synthetic page: %q", p)
 	}
-	switch m[1] {
-	case "pending-live-gate":
-	case "passed":
-		if n := strings.Count(doc, "______"); n > 0 {
-			t.Errorf("%s says passed but %d observed slot(s) are still blank", nginxDockerLiveDoc, n)
+	commit := strings.Repeat("a1", 20)
+	for _, d := range []struct{ name, old, new, want string }{
+		{"failing verdict", "- observed: e4\n- verdict: pass", "- observed: e4\n- verdict: fail", "item 4"},
+		{"missing verdict", "- observed: e6\n- verdict: pass\n", "- observed: e6\n", "item 6"},
+		{"commit is not the PR head", "- PR head: " + commit, "- PR head: " + commit[:39] + "0", "PR head"},
+		{"binary sum differs", "- release binary sha256: " + strings.Repeat("b2", 32), "- release binary sha256: " + strings.Repeat("b2", 31) + "b0", "shipped binary"},
+		{"old kernel", "- kernel: 6.1.0-18-amd64", "- kernel: 5.2.0", "A-31"},
+		{"blank slot", "- observed: e2\n", "- observed: ______\n", "blank"},
+		{"dirty version", "- nexusd version: v0.2.0-rc1", "- nexusd version: v0.2.0-rc1-dirty", "release tag"},
+		{"describe version", "- nexusd version: v0.2.0-rc1", "- nexusd version: v0.1.0-rc5-3-g1a2b3c4", "release tag"},
+	} {
+		if strings.Count(good, d.old) != 1 {
+			t.Fatalf("%s: the defect's anchor %q is not in the good page exactly once", d.name, d.old)
 		}
-	default:
-		t.Errorf("%s status %q, want pending-live-gate or passed", nginxDockerLiveDoc, m[1])
+		p := ndLivePageProblems(strings.Replace(good, d.old, d.new, 1))
+		if !strings.Contains(strings.Join(p, "\n"), d.want) {
+			t.Errorf("%s: the gate's problems %q do not name %q", d.name, p, d.want)
+		}
+	}
+
+	// Step 3: the committed page.
+	doc := readDoc(t, nginxDockerLiveDoc)
+	for _, prob := range ndLivePageProblems(doc) {
+		t.Errorf("%s: %s", nginxDockerLiveDoc, prob)
 	}
 	for _, s := range []string{"What the check proves", "Before you start", "What it touches", "Procedure",
-		"An interrupted run", "How the readbacks are done", "Transcript", "Known before the run"} {
+		"An interrupted run", "How the readbacks are done", "Run identity", "Transcript", "Known before the run"} {
 		if section(doc, s) == "" {
 			t.Errorf("%s has no %q section", nginxDockerLiveDoc, s)
 		}
 	}
-	for i := 1; i <= 6; i++ {
-		requireAll(t, nginxDockerLiveDoc, doc, "NFR-5 item "+string(rune('0'+i)))
-	}
 	requireAll(t, nginxDockerLiveDoc+" known-before-run", section(doc, "Known before the run"), "A-3", "A-7", "ASM-1")
+	if m := ndStatusRE.FindStringSubmatch(doc); m != nil && m[1] == "passed" {
+		v, _ := ndField(section(doc, "Run identity"), "nexusd version")
+		c, _ := ndField(section(doc, "Run identity"), "nexusd commit")
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Logf("git not on PATH: the release tag check is skipped")
+		} else if out, err := exec.Command("git", "-C", repoRoot(t), "rev-parse", "--verify", "--quiet", v+"^{commit}").Output(); err != nil {
+			t.Logf("tag %s is not in this checkout: the release tag check is skipped", v)
+		} else if got := strings.TrimSpace(string(out)); got != c {
+			t.Errorf("%s: tag %s is commit %s, but the page records nexusd commit %s", nginxDockerLiveDoc, v, got, c)
+		}
+	}
 	ndScanSensitive(t, nginxDockerLiveDoc, doc)
 	requireAll(t, "docs/nginx.md", readDoc(t, "docs/nginx.md"), "verification/nginx-docker-live.md")
 }

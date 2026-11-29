@@ -108,6 +108,13 @@ func TestDockerFixtureProvenanceAndScrub(t *testing.T) {
 	//       and `/Users/devuser`;
 	//     - no `NetworkSettings`, `GraphDriver`, `LogPath`, `ResolvConfPath`, `HostsPath` or
 	//       `HostnamePath` key;
+	//     - no `Config.Labels` key and no `HostConfig.LogConfig` key (the image's `maintainer` label
+	//       holds an email address);
+	//     - a `Config.Hostname`, where present, equal to the first 12 hex digits of the fixed
+	//       placeholder container ID;
+	//     - `Config.Env` keys only `PATH`, `NGINX_*`, `NJS_*`, `PKG_RELEASE` and `DYNPKG_RELEASE`, plus
+	//       the keys a `synthetic` row names (any other key means the capture used `-e`);
+	//     - no email address (`\w@\w`) in any fixture;
 	//     - a container `Name` that is always `/nginx` (or `/nginx-old-…` in the replacement fixture).
 }
 
