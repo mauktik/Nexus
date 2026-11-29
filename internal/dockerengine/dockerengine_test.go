@@ -44,8 +44,8 @@ func TestConstructionMovedUnchanged(t *testing.T) {
 	//     the repository stays 1 (TC-ERR6).
 }
 
-// nginx-docker-runtime TC-105: Track reports whether the call itself got a connection to the Engine
-// Owner WI 2.1. Type: integration. Requirements: FR-4, NFR-4 (F6, A-39).
+// nginx-docker-runtime TC-105: Track reports whether the request was fully written to the Engine
+// Owner WI 2.1. Type: integration. Requirements: FR-4, NFR-4 (F6, A-39; reviews F24, F31).
 func TestTrackDelivery(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-105 (WI 2.1)")
 
@@ -57,22 +57,39 @@ func TestTrackDelivery(t *testing.T) {
 	//   - **dropped:** the server reads the full request, hijacks the connection and closes it with no
 	//     response;
 	//   - **reset by `GetConn`:** the server answers a first request with `Connection: close`, then
-	//     closes its listener before the second.
+	//     closes its listener before the second;
+	//   - **failed write on reuse (F24, F31):** the transport's `DialContext` returns a wrapper around
+	//     the first connection. The first request (a `GET /_ping`, standing for moby's version
+	//     negotiation) succeeds and leaves the connection idle in the pool. From then on the wrapper
+	//     fails every `Write` on that connection with `EPIPE`, and every later dial is refused with
+	//     `ECONNREFUSED`. The wrapper counts dials. This is WI 2.1's deterministic case: a server that
+	//     just closes an idle connection is timing-dependent and is not used.
 	// Steps:
-	//   1. For each row except the last, `ctx, d := Track(context.Background())`, send one request with
-	//     `ctx`, and read `d.Connected()`.
-	//   2. For the last row, send two requests with the same tracked `ctx` (the first stands for moby's
-	//     version negotiation `Ping`), and read `Connected()` after each.
-	//   3. Repeat the answered and refused rows through a real moby `client.Client` built by
+	//   1. For each row except the last two, `ctx, d := Track(context.Background())`, send one request
+	//     with `ctx`, and read `d.Connected()`.
+	//   2. For the reset row, send two requests with the same tracked `ctx` (the first stands for
+	//     moby's version negotiation `Ping`), and read `Connected()` after each.
+	//   3. For the failed-write row, send the `GET /_ping` untracked, then `ctx, d :=
+	//     Track(context.Background())` and a bodyless `POST /containers/x/kill` with `ctx`, and read
+	//     `d.Connected()` and the wrapper's dial count.
+	//   4. **Negative control.** Repeat step 3 with a test-local tracker that sets its flag on
+	//     `GotConn` instead of `WroteRequest` (the semantics F24 removed).
+	//   5. Repeat the answered and refused rows through a real moby `client.Client` built by
 	//     `NewClient` (`Ping`), with a tracked context.
 	// Expected:
 	//   - refused and absent: the request fails, and `Connected()` is false.
 	//   - answered: `Connected()` is true.
-	//   - dropped: the request fails with an EOF-class transport error, and `Connected()` is true. That
-	//     is the "sent, no answer" case moby also wraps in `errConnectionFailed`.
+	//   - dropped: the request fails with an EOF-class transport error, and `Connected()` is true. The
+	//     request was fully written: that is the "sent, no answer" case moby also wraps in
+	//     `errConnectionFailed`.
 	//   - reset: `Connected()` is true after the first request and false after the second. `GetConn`
 	//     cleared the flag, so the earlier success does not leak into the later call.
-	//   - Step 3 agrees with steps 1 and 2.
+	//   - failed write on reuse: the `POST` fails, `Connected()` is false, and the wrapper saw exactly
+	//     one redial, which was refused. That redial is `net/http`'s single `nothingWrittenError`
+	//     retry, and its refusal ends it.
+	//   - Step 4's `GotConn` tracker reports true for the same row. So this row is the one that fails a
+	//     `GotConn` implementation: every other row gives the same answer under both semantics.
+	//   - Step 5 agrees with steps 1 and 2.
 	//   - A `Delivery` read from several goroutines under `-race` reports no race (`atomic.Bool`).
 }
 

@@ -257,31 +257,41 @@ func TestNginxDockerDocsPart2(t *testing.T) {
 }
 
 // nginx-docker-runtime TC-86: docs describe the docker shadow test and its security boundary
-// Owner WI 5.4. Type: unit. Requirements: FR-16, OQ-3 (D-12, A-42).
+// Owner WI 5.4. Type: unit. Requirements: FR-16, OQ-3 (revised) (D-13, A-42; reviews F27, F28).
 func TestNginxDockerDocsPart3(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-86 (WI 5.4)")
 
 	doc := readDoc(t, "docs/nginx.md")
 	requireAll(t, `docs/nginx.md "Validation: live and shadow tests"`, section(doc, "Validation: live and shadow tests"),
-		"mount, network and UTS namespaces", "not its user or PID namespace", "minimal", "/proc",
-		"tmpfs", "container.includeDir", "resolv")
-	// WI 5.4's four parts (review F16, D-12): how it runs, what confines it,
-	// what remains (A-42), and that the image must be trusted.
+		"mount, network, UTS, IPC and PID namespaces", "docker exec", "user namespace", "private copy",
+		"tmpfs", "container.includeDir", "cgroup", "/proc", "resolv")
+	// WI 5.4's four parts (D-13; reviews F27, F28): how it runs, what
+	// confines it, what remains (A-42's seven items), and that the trust
+	// needed is the container's own.
 	secText := []string{
-		"uid 0", "PID", "IPC", "seccomp", "AppArmor",
-		"read-only tmpfs", "thread-self", "/proc/sys", "/proc/sysrq-trigger",
-		"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_NET_BIND_SERVICE", "no_new_privs",
-		"System V IPC", "device node", "malicious",
+		// How it runs.
+		"container.nginx", "writable layer", "uid 0", "cgroup", "bounding set", "no_new_privs", "AppArmor", "seccomp",
+		// What confines it.
+		"signals", "System V IPC", "POSIX message queues", "masked", "block device", "pids limit", "memory limit",
+		"keyctl", "add_key", "request_key", "clone3", "userfaultfd", "perf_event_open", "bpf", "io_uring", "personality",
+		"stdin, stdout and stderr",
+		// What remains: the seven residuals.
+		"SELinux", "cgroup namespace", "/proc/<pid>/root", "visible",
+		// The trust sentence.
+		"container's own",
 	}
+	// D-12's text, which D-13 replaced: none of it may remain.
+	d12Text := []string{"minimal /proc", "minimal `/proc`", "read-only tmpfs", "already implies", "not to be malicious",
+		"shadowCapAllow"}
 	for _, d := range []struct{ name, text string }{
 		{`docs/nginx.md "Security"`, section(doc, "Security")},
 		{"docs/security.md", readDoc(t, "docs/security.md")},
 	} {
 		requireAll(t, d.name, d.text, secText...)
-		// WI 5.4 replaces the earlier claim that the image is trusted at the
-		// level nginx:config already implies.
-		if strings.Contains(d.text, "already implies") {
-			t.Errorf("%s still says the trust is the level nginx:config already implies", d.name)
+		for _, old := range d12Text {
+			if strings.Contains(d.text, old) {
+				t.Errorf("%s still holds D-12's text %q (D-13 replaced it)", d.name, old)
+			}
 		}
 	}
 	if strings.Contains(section(doc, "Running nginx in Docker"), "not yet supported") {
@@ -594,11 +604,12 @@ func TestNginxDockerFilesFollowConventions(t *testing.T) {
 	const goHead = "// SPDX-FileCopyrightText: 2026 Mauktik Gandhi\n// SPDX-License-Identifier: Apache-2.0\n"
 	var files []string
 	for _, n := range []string{"runtime", "engine", "dockerctl", "dockerexec", "dockerexec_linux", "dockerexec_other",
-		"dockerprovider", "dockerhelper", "nsjoin_linux", "dockershadow_linux"} {
+		"dockerprovider", "dockerhelper", "nsjoin_linux", "dockershadow_linux", "shadowseccomp_linux"} {
 		files = append(files, "internal/providers/nginx/"+n+".go")
 	}
 	for _, n := range []string{"dockermode", "engine_fidelity", "fakeengine", "dockerctl", "dockerexec", "dockerprovider",
-		"dockerhelper", "reloadverify_docker", "dockerreload", "nsjoin_linux", "fakecontainer_linux", "dockershadow_linux"} {
+		"dockerhelper", "reloadverify_docker", "dockerreload", "nsjoin_linux", "fakecontainer_linux", "dockershadow_linux",
+		"shadowseccomp_linux"} {
 		files = append(files, "internal/providers/nginx/"+n+"_test.go")
 	}
 	files = append(files, "internal/providers/nginx/dockerspike_test.go",
@@ -618,6 +629,29 @@ func TestNginxDockerFilesFollowConventions(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "internal/providers/nginx/dockerexec_other.go")); err != nil {
 		t.Errorf("dockerexec_linux.go has no dockerexec_other.go: %v", err)
+	}
+	// shadowseccomp_linux.go (D-13) is reached only from dockershadow_linux.go: its two
+	// identifiers appear in no other production file of the package.
+	nginxDir := filepath.Join(root, "internal/providers/nginx")
+	entries, err := os.ReadDir(nginxDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", nginxDir, err)
+	}
+	filterUse := regexp.MustCompile(`\b(?:installShadowFilter|shadowFilter)\b`)
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") ||
+			n == "shadowseccomp_linux.go" || n == "dockershadow_linux.go" {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(nginxDir, n))
+		if err != nil {
+			t.Errorf("read %s: %v", n, err)
+			continue
+		}
+		if filterUse.Match(b) {
+			t.Errorf("%s references the shadow filter; only dockershadow_linux.go may (TC-103)", n)
+		}
 	}
 	// The package builds without the Linux-only files: nsjoin_linux.go and dockershadow_linux.go
 	// are reached only from other _linux.go files.

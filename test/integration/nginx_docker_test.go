@@ -132,23 +132,29 @@ func TestNginxDockerBadWriteRolledBack(t *testing.T) {
 
 // nginx-docker-runtime TC-93: whatIf on the official image returns a verdict and leaves nothing
 // behind
-// Owner WI 6.1. Type: integration (harness). Requirements: FR-11, A-3, A-4, A-27, A-28, NFR-5
-// (item 5, supporting).
+// Owner WI 6.1. Type: integration (harness). Requirements: FR-11, A-3, A-4, A-27, A-28, A-41, A-48, NFR-5 (item 5, supporting) (D-13).
 func TestNginxDockerWhatIf(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-93 (WI 6.1)")
 
 	// Setup: Before the run, take `docker exec nginx cat /proc/1/mountinfo`, `docker exec nginx ls -la
-	// /etc/nginx/conf.d`, the harness's `find /srv/nginx -type f -exec sha256sum {} +`, and
-	// `/proc/1/mountinfo` of the harness.
+	// /etc/nginx/conf.d`, the harness's `find /srv/nginx -type f -exec sha256sum {} +`,
+	// `/proc/1/mountinfo` of the harness, `docker top nginx -eo pid,comm`, and the container's
+	// `cgroup.procs` (from the cgroup path in the harness's `/proc/<State.Pid>/cgroup`).
 	// Steps:
 	//   1. `nexus nginxsite add --what-if` with a valid site.
 	//   2. Repeat with an invalid site.
-	//   3. Take all four readings again.
+	//   3. Take all the readings again.
 	// Expected:
-	//   - Step 1 gives `valid: true`. On the official image this is only possible with the fresh
-	//     procfs, because `error.log` resolves through `/dev/stderr` (A-3).
+	//   - Step 1 gives `valid: true`. On the official image this is only possible when nginx runs in
+	//     the container's PID namespace, because `error.log` resolves through `/dev/stderr` to
+	//     `/proc/self/fd/2` (A-3). It also confirms A-41 on the shipped binary: the image's `nginx -t`
+	//     passes with the container's own `/proc`, the master's capability set, `no_new_privs`, the
+	//     container's cgroup and AppArmor profile, and `shadowFilter`.
 	//   - Step 2 gives `valid: false` with real nginx's `[emerg]` line naming the candidate.
-	//   - All four readings are byte-identical to the readings from before.
+	//   - The mountinfo, listing and hash readings are byte-identical to the readings from before.
+	//   - No shadow process is left (A-48): `docker top nginx` lists the same master and worker PIDs as
+	//     before and nothing else, the container's `cgroup.procs` holds the same PIDs as before, and no
+	//     process in the harness's `/proc` has a cmdline containing `shadow-test`.
 }
 
 // nginx-docker-runtime TC-94: A disabled-site write is shadow-tested on the real image
