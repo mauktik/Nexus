@@ -94,18 +94,18 @@ func TestDockerSpikeVerdicts(t *testing.T) {
 		//   - `confirmed` when `joins`, `ok`, `hostname_ok`, `osrelease_ok` and `http_ok` are all `100`,
 		//     `host_http` is `refused` (the negative control: the marker port is not reachable from the
 		//     host's network namespace, so a joined dial that returns the marker was made inside the
-		//     container's; review F17), `join_port` is an integer in 1024 to 65535 other than 80, and there
-		//     is no `error=` line. Otherwise `falsified`, with the error lines in the failure message. A
-		//     `host_http` of `answered` is `falsified` with "the network check is vacuous: the host answers
-		//     on the marker port".
+		//     container's; review F17), `join_port` is an integer from 20000 to 29999 (WI 1.4 step 2), and
+		//     there is no `error=` line. Otherwise `falsified`, with the error lines in the failure
+		//     message. A `host_http` of `answered` is `falsified` with "the network check is vacuous: the
+		//     host answers on the marker port".
 		//   - `container_hostname` is the 12-hex scrubbed placeholder (TC-S9), and `image_os_id` is
 		//     non-empty.
 		//   - The recomputed verdict equals the README's A-1 row and is `confirmed`.
 	})
 
-	// nginx-docker-runtime TC-S5: A-3 and A-4 are recomputed: /proc/self is ENOENT until a fresh
-	// procfs, which the container never sees
-	// Owner WI 1.4. Type: unit. Requirements: FR-11 (D-7) (A-3, A-4).
+	// nginx-docker-runtime TC-S5: A-3 and A-4 are recomputed: /proc/self is ENOENT until the minimal
+	// /proc, which the container never sees
+	// Owner WI 1.4. Type: unit. Requirements: FR-11 (D-7, D-12) (A-3, A-4).
 	t.Run("A-3 and A-4", func(t *testing.T) {
 		t.Skip("not implemented: nginx-docker-runtime TC-S5 (WI 1.4)")
 
@@ -114,8 +114,10 @@ func TestDockerSpikeVerdicts(t *testing.T) {
 		//   1. Recompute both verdicts.
 		// Expected:
 		//   - A-3 is `confirmed` when `pre_readlink_self` and `pre_open_errorlog` are both `ENOENT`, and
-		//     `post_readlink_self` and `post_open_errorlog` are both `ok`.
-		//   - A-4 is `confirmed` when `mount_proc` is `ok`, `ctr_mountinfo_before` equals
+		//     `post_readlink_self` and `post_open_errorlog` are both `ok`, after the minimal `/proc`.
+		//   - A-4 is `confirmed` when `mount_proc` is `ok`, which means every sub-step of the
+		//     minimal-`/proc` build succeeded: the tmpfs, the staging procfs, the bind, the links, the
+		//     detach and the read-only remount (Data Flow 6 step 4.3). Also, `ctr_mountinfo_before` equals
 		//     `ctr_mountinfo_after`, and `host_mountinfo_before` equals `host_mountinfo_after`.
 		//   - Each recomputed verdict equals its README row and is `confirmed`.
 	})
@@ -133,8 +135,9 @@ func TestDockerSpikeVerdicts(t *testing.T) {
 		//   - A-27 is `confirmed` when `host_dev == ctr_dev` and `host_ino == ctr_ino`.
 		//   - A-28 is `confirmed` when `fstatfs_magic` equals `TMPFS_MAGIC` (`unix.TMPFS_MAGIC` where the
 		//     build has it, otherwise the constant `0x01021994` from `statfs(2)`, named in the test),
-		//     `entries` is `default.conf,extra`, `marker` is `ok`, the two container mountinfo hashes are
-		//     equal, and `tree_before == tree_after`.
+		//     `entries` is `default.conf,extra,nexus-spike-marker.conf` (the image's default site, the
+		//     nested bind and the F17 marker site), `marker` is `ok`, the two container mountinfo hashes
+		//     are equal, and `tree_before == tree_after`.
 		//   - Each recomputed verdict equals its README row and is `confirmed`.
 	})
 
@@ -149,48 +152,69 @@ func TestDockerSpikeVerdicts(t *testing.T) {
 		//   - WI 2.3: A-7, A-9;
 		//   - WI 4.1 (Phase 4): A-7, A-9;
 		//   - WI 5.1: A-1, A-3;
-		//   - WI 5.2: A-1, A-3, A-4, A-27, A-28, D-12 (review F16; TC-S13).
+		//   - WI 5.2: A-1, A-3, A-4, A-27, A-28, A-40 and A-41 (D-12, review F16; TC-S13).
 		// Steps:
 		//   1. Compare the README's verdict table with the verdicts of TC-S2 to TC-S6 and TC-S13.
 		//   2. For each gate row, read its assumptions' recomputed verdicts.
 		// Expected:
-		//   - The README lists exactly A-1, A-3, A-4, A-7, A-9, A-27, A-28 and D-12, each once, and each
-		//     README verdict equals the recomputed one.
+		//   - The README lists exactly A-1, A-3, A-4, A-7, A-9, A-27, A-28, A-40 and A-41, each once, and
+		//     each README verdict equals the recomputed one.
 		//   - Every gate row's assumptions are `confirmed`. A `falsified` one fails the test with "WI <n>
 		//     may not start: <A-x> is falsified; the architect revises WI <n> first". The test is the T0
 		//     recompute gate: `make check` fails while a readback is missing or a gated verdict is not
 		//     `confirmed`.
 	})
 
-	// nginx-docker-runtime TC-S13: D-12 is recomputed: the container's own masks are re-applied over
-	// the fresh procfs, and /proc/sys is read-only again
-	// Owner WI 1.4. Type: unit. Requirements: FR-11, CON-6 (review F16, D-12).
-	t.Run("D-12", func(t *testing.T) {
+	// nginx-docker-runtime TC-S13: D-12 is recomputed: the minimal /proc holds only the probe's own
+	// process, the masks outside /proc stay, and the image's nginx -t
+	// passes under the narrowed credentials
+	// Owner WI 1.4. Type: unit. Requirements: FR-11, CON-6, A-5 (review F16, D-12; A-40, A-41).
+	t.Run("A-40 and A-41", func(t *testing.T) {
 		t.Skip("not implemented: nginx-docker-runtime TC-S13 (WI 1.4)")
 
-		// Setup: The committed readback. The spike container is a default, unprivileged one, so its inspect
-		// carries Docker's default lists. In the private copy of the container's mount namespace, after the
-		// fresh procfs mount, the probe applies the inspect's lists as runc does: `/dev/null` bound over a
-		// masked file, a read-only empty tmpfs over a masked directory, and a read-only bind remount of
-		// each read-only path, with `ENOENT` alone meaning "absent, skipped".
+		// Setup:
+		//   - The committed readbacks. The spike container is a default, unprivileged one. On one joined
+		//     thread the probe ran `minimalProc(getpid())`, the exact sequence of Data Flow 6 step 4.3,
+		//     then took the D-12 readbacks, narrowed its credentials as step 4.7 does, and exec'd the
+		//     image's own `/usr/sbin/nginx -t` (WI 1.4 step 6).
+		//   - `allow` is a test-local literal typed from the architecture's `shadowCapAllow`:
+		//     `1<<unix.CAP_CHOWN | 1<<unix.CAP_DAC_OVERRIDE | 1<<unix.CAP_FOWNER |
+		//     1<<unix.CAP_NET_BIND_SERVICE`. WI 1.4 lands before WI 5.2's constant exists, and TC-125
+		//     checks that the probe and the shipped constant name the same four.
+		//   - `want = cap_bnd & allow`, with `cap_bnd` parsed as hex from `proc-master.txt`.
 		// Steps:
-		//   1. Recompute the verdict.
+		//   1. Recompute A-40 and A-41.
 		// Expected:
-		//   - `confirmed` when all of these hold, otherwise `falsified`:
+		//   - A-40 is `confirmed` when all of these hold, otherwise `falsified` naming the key:
+		//     - `proc_entries` is exactly `<probe_pid>`, `self` and `thread-self`. Any other entry, a host
+		//       PID such as `1` among them, is `falsified` with "the shadow's /proc lists another process";
+		//     - `post_core_pattern_wronly`, `post_sysrq_wronly` and `post_proc1_root` are `ENOENT`, and
+		//       `post_proc_create` is `EROFS`. The probe is full root in the initial user namespace with
+		//       every capability, so these values can come only from the minimal `/proc`, never from a
+		//       permission check. An `EROFS` for `post_core_pattern_wronly` or `post_sysrq_wronly` is what
+		//       the rejected mask replay gives, and it is `falsified`;
 		//     - `masked_paths` contains `/proc/kcore`, `/proc/keys` and `/proc/timer_list`, and
-		//       `readonly_paths` contains `/proc/sys` and `/proc/sysrq-trigger` (the lists came from a real
-		//       inspect, not an empty or privileged one);
-		//     - `mask_apply` is `ok`;
-		//     - `post_mask_core_pattern_wronly` and `post_mask_sysrq_wronly` are both `EROFS`. The probe is
-		//       full root in the initial user namespace with every capability, so `EROFS` can come only
-		//       from the read-only remount, never from a permission check;
-		//     - `post_mask_kcore` is `devnull` or `ENOENT`.
-		//   - The recomputed verdict equals the README's D-12 row and is `confirmed` (an entry gate of WI
-		//     5.2; TC-S7).
+		//       `readonly_paths` contains `/proc/sys` and `/proc/sysrq-trigger`. So the lists came from a
+		//       real default inspect, not an empty or privileged one;
+		//     - `outside_proc_masks` has exactly one entry for each entry of the two lists that is not
+		//       under `/proc/`, in list order, and at least one (Docker's default `MaskedPaths` holds
+		//       `/sys/firmware`). No entry is `exposed`;
+		//     - `shadow_cap_bnd`, parsed as hex, equals `want`, and its `CAP_SYS_ADMIN` and
+		//       `CAP_SYS_PTRACE` bits are clear.
+		//   - A-41 is `confirmed` when `nginx_t_exit` is `0` and `nginx_t_tail` contains `test is
+		//     successful`. Otherwise `falsified`, with the tail in the message.
+		//   - Each recomputed verdict equals its README row (`A-40`, `A-41`) and is `confirmed`. Both are
+		//     entry gates of WI 5.2 (TC-S7).
 		//   - The two lists, parsed, equal the `HostConfig.MaskedPaths` and `HostConfig.ReadonlyPaths` of
-		//     the captured running-container inspect fixture of WI 2.1, in order (one real-shape source for
-		//     TC-120 and TC-121). If the capture's Engine differs from the spike's, the test logs both
-		//     Engine versions and compares only the `/proc` entries.
+		//     the captured running-container inspect fixture of WI 2.1, in order. That fixture is the
+		//     real-shape source of TC-120's `mask-replay` control. If the capture's Engine differs from the
+		//     spike's, the test logs both Engine versions and compares only the `/proc` entries.
+		//   - **Negative control (through TC-S8's functions).** Each of these edits of `procfs.txt` turns
+		//     A-40 or A-41 `falsified`, naming the key: `proc_entries` with `1` added (a `/proc` that lists
+		//     host PIDs); `post_proc1_root=ok`; `post_core_pattern_wronly=EROFS` (the mask replay); one
+		//     `outside_proc_masks` entry set to `exposed`; `shadow_cap_bnd` set to `cap_bnd` unnarrowed
+		//     with bit 21 (`CAP_SYS_ADMIN`) added, and separately with bit 19 (`CAP_SYS_PTRACE`) added; and
+		//     `nginx_t_exit=1`.
 	})
 }
 
@@ -208,8 +232,10 @@ func TestDockerSpikeGateRejectsDefects(t *testing.T) {
 	//   - `exec-pid.txt` `ns_pid` changed to `host_ns_pid`'s value, and separately `after_exit_code=0`;
 	//   - `join.txt` `ok=99` with one `error=setns-mnt EINVAL` line, and separately
 	//     `host_http=answered`;
-	//   - `procfs.txt` `post_mask_core_pattern_wronly=ok`, and separately `readonly_paths` without
-	//     `/proc/sys`;
+	//   - `procfs.txt`, D-12, one subtest each: `proc_entries` with `1` added; `post_proc1_root=ok`;
+	//     `post_core_pattern_wronly=EROFS`; `post_proc_create=ENOENT`; one `outside_proc_masks` entry
+	//     set to `exposed`; `shadow_cap_bnd` with bit 21 (`CAP_SYS_ADMIN`) set; `shadow_cap_bnd` with
+	//     bit 19 (`CAP_SYS_PTRACE`) set; `readonly_paths` without `/proc/sys`; and `nginx_t_exit=1`;
 	//   - `procfs.txt` `pre_readlink_self=ok`;
 	//   - `devino.txt` `ctr_ino` incremented;
 	//   - `tmpfs.txt` `entries=` (empty) and separately `ctr_mountinfo_after` changed;
@@ -288,8 +314,8 @@ func TestDockerSpikeProbeBuilds(t *testing.T) {
 	//   - The ELF has no `PT_INTERP` program header and no `DT_NEEDED` entry (the `STATICCHECK` rule).
 	//   - Step 3 lists no package under `testdata/`, so `go build ./...` and `go vet ./...` skip the
 	//     probe.
-	//   - `probe/main.go` has the SPDX header and the subcommands `join`, `procfs`, `devino`, `tmpfs`
-	//     and `pidfd-kill` (a `switch` over `os.Args[1]`, read with `go/parser`).
+	//   - `probe/main.go` has the SPDX header and the subcommands `hostdial`, `join`, `procfs`,
+	//     `devino`, `tmpfs` and `pidfd-kill` (a `switch` over `os.Args[1]`, read with `go/parser`).
 }
 
 // nginx-docker-runtime TC-118: The spike probe's join sequence is the one nsjoin_linux.go ships
@@ -345,22 +371,50 @@ func TestSpikeProbeDialAndGoroutineRules(t *testing.T) {
 	//     no `stop` receive, are each reported (negative control).
 }
 
-// nginx-docker-runtime TC-125: The spike probe's mask sequence is the one the shipped shadow child
-// applies
-// Owner WI 5.2. Type: unit. Requirements: CON-6, NFR-4 (review F16, D-12; the pattern of TC-118).
-func TestSpikeProbeMasksMatchShipped(t *testing.T) {
+// nginx-docker-runtime TC-125: The spike probe's minimal-/proc and credential sequences are the
+// ones the shipped shadow child runs
+// Owner WI 5.2. Type: unit. Requirements: CON-6, NFR-4, A-5 (review F16, D-12; the pattern of TC-118).
+func TestSpikeProbeMinimalProcMatchesShipped(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-125 (WI 5.2)")
 
-	// Setup: Both files, parsed with `go/parser` (portable).
+	// Setup:
+	//   - Both files, parsed with `go/parser` (portable).
+	//   - In each file, the minimal-`/proc` function is the one named `minimalProc` (WI 1.4 step 6 runs
+	//     `minimalProc(getpid())`). The credential function is the one that holds the `PR_CAPBSET_DROP`
+	//     call.
+	//   - The expected sequence is typed from the architecture's Data Flow 6 steps 4.3 and 4.7.
 	// Steps:
-	//   1. List, in source order, the `unix.*` calls of both functions with their flag arguments, and
-	//     the errno each treats as "absent, skipped".
+	//   1. For each function, list in source order every call to `unix.*`, `os.Mkdir`, `os.Symlink`,
+	//     `os.Remove`, `os.ReadDir` and `os.Readlink`. Record each flag argument as the set of its
+	//     `|`-joined identifiers, and each literal argument as written.
+	//   2. Compare the probe's lists with the shipped ones, and both with the expected sequence.
+	//   3. Repeat on planted copies in `t.TempDir()`.
 	// Expected:
-	//   - The two ordered lists are equal: for a masked file `Mount("/dev/null", p, "", MS_BIND, "")`;
-	//     for a masked directory `Mount("tmpfs", p, "tmpfs", MS_RDONLY, …)`; for a read-only path
-	//     `Mount(p, p, "", MS_BIND|MS_REC, "")` then a remount with
-	//     `MS_BIND|MS_REMOUNT|MS_RDONLY|MS_REC` (the flags of the architect's D-12; this list follows
-	//     it).
-	//   - Both treat only `ENOENT` as skipped.
-	//   - The probe's doc comment says the sequence must stay identical to the shipped function.
+	//   - The two `minimalProc` lists are equal, and they are, in order:
+	//     1. a `tmpfs` mount on `/proc` with `MS_NOSUID|MS_NODEV|MS_NOEXEC` and data
+	//       `size=64k,mode=0555`;
+	//     2. a mkdir of `/proc/.nexus-stage`, mode `0500`;
+	//     3. a `proc` mount on it with `MS_NOSUID|MS_NODEV|MS_NOEXEC`;
+	//     4. a mkdir of `/proc/<pid>`, mode `0555`;
+	//     5. an `MS_BIND` mount of `/proc/.nexus-stage/<pid>` on it;
+	//     6. the symlinks `/proc/self` → `<pid>` and `/proc/thread-self` → `<pid>/task/<pid>`;
+	//     7. an unmount of `/proc/.nexus-stage` with `MNT_DETACH`, then its removal;
+	//     8. a remount of `/proc` with `MS_REMOUNT|MS_BIND|MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC`;
+	//     9. the final check, a readdir of `/proc` and a readlink of `/proc/self`, after which a
+	//       mismatch returns a non-nil error.
+	//   - The two credential lists are equal: `PR_SET_NO_NEW_PRIVS`, `PR_CAP_AMBIENT` with
+	//     `PR_CAP_AMBIENT_CLEAR_ALL`, a `Capset` with inheritable 0, then a loop from 0 to `capLast`
+	//     that calls `PR_CAPBSET_DROP` for each capability not in `capBnd & <allowlist>`.
+	//   - The probe's allowlist expression and the shipped `shadowCapAllow` name the same set of
+	//     `unix.CAP_*` identifiers: exactly `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER` and
+	//     `CAP_NET_BIND_SERVICE`.
+	//   - In neither file does `minimalProc` mount `proc` anywhere but `/proc/.nexus-stage`.
+	//   - **Negative control.** Each planted copy is reported, naming the call:
+	//     - `minimalProc` without the read-only remount;
+	//     - with the unmount flags `0` instead of `MNT_DETACH`;
+	//     - with `proc` mounted on `/proc` directly (the design before D-12);
+	//     - without the final readdir check;
+	//     - an allowlist with `CAP_SYS_PTRACE` added;
+	//     - an allowlist with `CAP_SYS_ADMIN` added.
+	//   - The probe's doc comment says both sequences must stay identical to `dockershadow_linux.go`.
 }

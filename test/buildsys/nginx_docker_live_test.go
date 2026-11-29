@@ -257,17 +257,33 @@ func TestNginxDockerDocsPart2(t *testing.T) {
 }
 
 // nginx-docker-runtime TC-86: docs describe the docker shadow test and its security boundary
-// Owner WI 5.4. Type: unit. Requirements: FR-16, OQ-3.
+// Owner WI 5.4. Type: unit. Requirements: FR-16, OQ-3 (D-12, A-42).
 func TestNginxDockerDocsPart3(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-86 (WI 5.4)")
 
 	doc := readDoc(t, "docs/nginx.md")
 	requireAll(t, `docs/nginx.md "Validation: live and shadow tests"`, section(doc, "Validation: live and shadow tests"),
-		"mount, network and UTS namespaces", "not its user or PID namespace", "procfs",
+		"mount, network and UTS namespaces", "not its user or PID namespace", "minimal", "/proc",
 		"tmpfs", "container.includeDir", "resolv")
-	secText := []string{"seccomp", "AppArmor", "capability bounding set", "no_new_privs", "nginx:config"}
-	requireAll(t, `docs/nginx.md "Security"`, section(doc, "Security"), secText...)
-	requireAll(t, "docs/security.md", readDoc(t, "docs/security.md"), secText...)
+	// WI 5.4's four parts (review F16, D-12): how it runs, what confines it,
+	// what remains (A-42), and that the image must be trusted.
+	secText := []string{
+		"uid 0", "PID", "IPC", "seccomp", "AppArmor",
+		"read-only tmpfs", "thread-self", "/proc/sys", "/proc/sysrq-trigger",
+		"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_NET_BIND_SERVICE", "no_new_privs",
+		"System V IPC", "device node", "malicious",
+	}
+	for _, d := range []struct{ name, text string }{
+		{`docs/nginx.md "Security"`, section(doc, "Security")},
+		{"docs/security.md", readDoc(t, "docs/security.md")},
+	} {
+		requireAll(t, d.name, d.text, secText...)
+		// WI 5.4 replaces the earlier claim that the image is trusted at the
+		// level nginx:config already implies.
+		if strings.Contains(d.text, "already implies") {
+			t.Errorf("%s still says the trust is the level nginx:config already implies", d.name)
+		}
+	}
 	if strings.Contains(section(doc, "Running nginx in Docker"), "not yet supported") {
 		t.Error(`the docker section of docs/nginx.md still says "not yet supported"`)
 	}

@@ -128,11 +128,11 @@ func TestJoinRealContainer(t *testing.T) {
 	//     network check is vacuous: the host answers on the marker port", before any join. Port 80 is
 	//     never used: the systemd harness runs the distribution's nginx on the host's `:80` from boot,
 	//     so a host-namespace dial there would answer `Server: nginx` too.
-	//   - **Dial rule.** Every dial is `net.Dialer{Timeout: 2 * time.Second}.Dial("tcp",
+	//   - **Dial rule.** Every dial is `net.Dialer{Timeout: 2 * time.Second}.Dial("tcp4",
 	//     "127.0.0.1:<port>")` made synchronously on the locked goroutine, followed by
-	//     `conn.SetDeadline(time.Now().Add(2 * time.Second))`, a hand-written `GET / HTTP/1.0\r\nHost:
-	//     localhost\r\n\r\n`, and a bounded read. `http.Client` and `http.Transport` are not used:
-	//     their dial runs on another goroutine, which is in the host's network namespace
+	//     `conn.SetDeadline(time.Now().Add(2 * time.Second))`, a hand-written `GET / HTTP/1.0\r\n\r\n`,
+	//     and a read of at most 4 KiB (WI 1.4's dial rule). `http.Client` and `http.Transport` are not
+	//     used: their dial runs on another goroutine, which is in the host's network namespace
 	//     (`custom-http-client-timeout` applies to any client; this one has `Timeout` and a deadline).
 	// Steps:
 	//   1. Open `/proc/<pid>/ns/{mnt,net,uts}` (`O_RDONLY|O_CLOEXEC`).
