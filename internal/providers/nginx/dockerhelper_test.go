@@ -5,7 +5,7 @@
 //
 // Stubs of planning/nginx-docker-runtime/test-cases.md TC-47, TC-48, TC-49, TC-50, TC-51, TC-52,
 // TC-53, TC-54, TC-55, TC-56, TC-57, TC-60, TC-85, TC-110, TC-111, TC-112, TC-E5, TC-E8, TC-E10,
-// TC-ERR16, TC-ERR17, TC-ERR18, TC-ERR19, TC-ERR37.
+// TC-ERR16, TC-ERR17, TC-ERR18, TC-ERR19, TC-ERR37, TC-132.
 // Owner work items: 3.2, 5.3. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -439,4 +439,29 @@ func TestDockerStartDeadRefused(t *testing.T) {
 	//     changed" (see open item N-6).
 	//   - No pretest exec runs, because the container is not running (FR-8).
 	//   - Nothing is changed. The fake is still `dead`, and it recorded one `POST` start.
+}
+
+// nginx-docker-runtime TC-132: A healthy start with stateTimeout 500 ms ends outcome-unknown,
+// running but not yet stable
+// Owner WI 3.2. Type: integration. Requirements: FR-8, A-33, NFR-2.
+func TestDockerStartShortTimeoutNotYetStable(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-132 (WI 3.2)")
+
+	// Setup: The fake is exited 0 in the `healthy` model, so it reports `running` with one fixed
+	// `StartedAt` and `RestartCount` on every inspect after the start. `stateTimeout` is 500 ms,
+	// shorter than `dockerStableWindow` (1 s), so no timer jitter at the deadline can let the
+	// window close in time. `statePoll` is production's (250 ms).
+	// Steps:
+	//   1. Run `docker:start`, timing from the `POST` start to the result.
+	// Expected:
+	//   - The result is `outcome-unknown`, not success.
+	//   - Its last state reads "it is running but not yet stable for 1s (docker: <raw>)", where
+	//     `<raw>` is the `Raw` string the TC-24 formula builds from the fake's last inspect, never
+	//     typed in.
+	//   - The fake saw at least one `running` inspect during the wait, so the outcome is the
+	//     window, not a missing `running`.
+	//   - The fake recorded exactly one `POST` start, and the container is still `running`
+	//     afterwards: nothing was undone or retried.
+	//   - The time from the `POST` start to the result is at most
+	//     `stateTimeout + statePoll + boundSlack`.
 }
