@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2026 Mauktik Gandhi
+// SPDX-License-Identifier: Apache-2.0
+
+// Stub-style: SKIP-only (nginx-docker-runtime)
+//
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-74, TC-75, TC-76,
+// TC-77, TC-ERR32.
+// Owner work items: 5.1. Each test's body comment is the case's
+// Setup, Steps and Expected; the owning developer writes the
+// test from it once the symbols it names exist and deletes the t.Skip
+// line. An un-skipped passing test is the GREEN signal (test-strategy.md,
+// RED Stub Style).
+
+package nginx
+
+import "testing"
+
+// nginx-docker-runtime TC-74: joinContainer succeeds 500 times on fresh locked threads under load
+// Owner WI 5.1. Type: integration (T0-root). Requirements: CON-6, A-1, A-2, OQ-3.
+func TestJoinContainerRepeated(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-74 (WI 5.1)")
+
+	// Setup:
+	//   - `requireShadowRoot`, a fake container, and `runtime.GOMAXPROCS(8)` restored in cleanup.
+	//   - 32 goroutines allocate and sleep in a loop until the test ends.
+	//   - The fake container serves `127.0.0.1:<p>` in its own network namespace only. A host dial to
+	//     it is refused, which the test checks first.
+	// Steps:
+	//   1. 500 times, start a goroutine that calls `runtime.LockOSThread()` and opens the fake's
+	//     `ns/mnt`, `ns/net` and `ns/uts`. It calls `joinContainer`, reads `/.nexus-marker`, calls
+	//     `unix.Uname` and dials `127.0.0.1:<p>`. It then exits without unlocking.
+	// Expected:
+	//   - All 500 joins return nil. The marker equals the fake's, the nodename equals
+	//     `nexus-fake-<random>`, and the dial succeeds every time.
+	//   - Zero `EINVAL`.
+	//   - The test process's own `/proc/self/ns/mnt` is unchanged after all joins (read on a fresh
+	//     locked goroutine).
+}
+
+// nginx-docker-runtime TC-75: /proc/self in the joined mount namespace is ENOENT until a fresh
+// procfs is mounted
+// Owner WI 5.1. Type: integration (T0-root). Requirements: FR-11, A-3 (D-7).
+func TestJoinedProcSelfIsENOENT(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-75 (WI 5.1)")
+
+	// Setup: A fake container.
+	// Steps:
+	//   1. On a locked goroutine, call `joinContainer`.
+	//   2. `os.Readlink("/proc/self")` and `os.OpenFile("/var/log/nginx/error.log", O_WRONLY|O_APPEND,
+	//     0)`.
+	//   3. Mount a fresh `proc` on `/proc` in the private copy.
+	//   4. Repeat step 2.
+	// Expected:
+	//   - In step 2 both calls fail with `ENOENT`.
+	//   - In step 4 both succeed.
+	//   - The fake container's own `/proc/1/mountinfo`, read by the fake's own init through a control
+	//     pipe, shows no new `proc` mount (A-4).
+}
+
+// nginx-docker-runtime TC-76: Joins leave the host's and the container's mount tables unchanged
+// Owner WI 5.1. Type: integration (T0-root). Requirements: FR-11 (step 4), CON-6.
+func TestJoinsLeaveMountTablesUnchanged(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-76 (WI 5.1)")
+
+	// Setup: Read the host `/proc/1/mountinfo` and the fake container's `/proc/<init>/mountinfo`
+	// before the TC-74 loop.
+	// Steps:
+	//   1. Run 50 joins, each of which mounts a tmpfs at `/etc/nginx/conf.d` in its private copy.
+	//   2. Read both tables again.
+	// Expected: Both tables are byte-identical to the readings from before step 1.
+}
+
+// nginx-docker-runtime TC-77: Negative control: without unshare(CLONE_FS) the mount-namespace
+// join fails
+// Owner WI 5.1. Type: integration (T0-root). Requirements: CON-6, A-1.
+func TestJoinWithoutUnshareFSFails(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-77 (WI 5.1)")
+
+	// Setup: A fake container, and a locked goroutine in the multi-threaded test process.
+	// Steps:
+	//   1. Call `unix.Setns(mntfd, CLONE_NEWNS)` directly, with no `Unshare(CLONE_FS)` first.
+	// Expected:
+	//   - The call fails with `EINVAL`.
+	//   - The goroutine exits without unlocking, so the thread is discarded.
+	//   - This proves TC-74 can detect the failure mode it guards against. A green TC-74 is not
+	//     vacuous.
+}
+
+// nginx-docker-runtime TC-ERR32: Each namespace-join failure is named
+// Owner WI 5.1. Type: integration (T0-root). Requirements: CON-6, FR-11.
+func TestJoinContainerErrorsNamed(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-ERR32 (WI 5.1)")
+
+	// Setup: On locked goroutines:
+	//   - `mnt` is a closed fd;
+	//   - `mnt` is a regular file's fd;
+	//   - `net` is the mnt fd (the wrong type);
+	//   - `uts` is -1.
+	// Steps:
+	//   1. Call `joinContainer` once per case.
+	// Expected:
+	//   - The errors are "setns into the container's mount namespace: bad file descriptor", "… mount
+	//     namespace: invalid argument", "setns into the container's network namespace: invalid argument"
+	//     and "… UTS namespace: bad file descriptor".
+	//   - The goroutine exits without unlocking.
+}
