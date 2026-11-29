@@ -585,6 +585,9 @@ func TestNginxDockerFilesFollowConventions(t *testing.T) {
 		"dockerhelper", "reloadverify_docker", "dockerreload", "nsjoin_linux", "fakecontainer_linux", "dockershadow_linux"} {
 		files = append(files, "internal/providers/nginx/"+n+"_test.go")
 	}
+	files = append(files, "internal/providers/nginx/dockerspike_test.go",
+		"internal/providers/nginx/testdata/docker/spike/probe/main.go",
+		"internal/dockerengine/dockerengine.go", "internal/dockerengine/dockerengine_test.go")
 	files = append(files, "internal/config/nginx_docker_config_test.go", "test/integration/nginx_docker_test.go",
 		"test/buildsys/nginx_docker_live_test.go")
 	for _, f := range files {

@@ -3,8 +3,7 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-18, TC-19, TC-20,
-// TC-21, TC-22, TC-E1.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-18, TC-19, TC-20, TC-21, TC-22, TC-E1.
 // Owner work items: 2.1. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -15,50 +14,78 @@ package nginx
 
 import "testing"
 
-// nginx-docker-runtime TC-18: NewEngineClient is the docker provider's construction, socket check
-// included
-// Owner WI 2.1. Type: unit. Requirements: FR-3, CON-3, OOS-2.
-func TestNewEngineClientIsTheDockerConstruction(t *testing.T) {
+// nginx-docker-runtime TC-18: newEngine wraps the shared dockerengine.NewClient, socket check
+// included, and never returns a typed nil
+// Owner WI 2.1. Type: unit. Requirements: FR-3, CON-3, OOS-2 (D-11, review F1 and F8).
+func TestNewEngineUsesSharedConstruction(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-18 (WI 2.1)")
 
 	// Setup: The sockets `""`, `run/docker.sock` (relative), `unix:///run/docker.sock`,
 	// `tcp://127.0.0.1:2375`, and `/run/do\x00cker.sock`.
 	// Steps:
 	//   1. Call `newEngine(s)` for each socket.
-	//   2. Call `docker.New(...).Configure` with a docker section using the same socket.
+	//   2. Call `dockerengine.NewClient(s)` for each socket.
+	//   3. Call `docker.New(...).Configure` with a docker section using the same socket.
+	//   4. For `""`, `run/docker.sock` and `unix:///run/docker.sock`, build `newDockerEnv` on an input
+	//     whose `dockerSocket` is that socket, then call the env's close path (`runAction`'s
+	//     `e.docker.close()` branch, reached with whatever `newDockerEnv` returned).
 	// Expected:
-	//   - Every call fails, naming `providers.docker.socket`.
-	//   - The error text from step 1 equals the text from step 2 for each socket. That equality is the
-	//     proof of a single construction.
-	//   - `newEngine("/tmp/ng/d.sock")` succeeds without connecting: the fake records no request.
-	//   - `engine.go` imports no package other than the moby `client`, `api` and `errdefs` for Engine
-	//     access (`go list -json` `Imports`), and no production file in `internal/providers/nginx`
-	//     imports `net/http`. The existing nginx-provider TC-103 guard stays green unedited.
+	//   - Every call in steps 1 to 3 fails, naming `providers.docker.socket`.
+	//   - For each socket the three error texts are equal. That equality is the proof of a single
+	//     construction (CON-3).
+	//   - **Typed nil (F8).** In step 1, `eng == nil` holds as an interface comparison (`var eng
+	//     engineAPI; eng, err = newEngine(s); eng == nil`) for every failing socket. A
+	//     `reflect.ValueOf(eng).IsValid()` check is false too, so no non-nil `engineAPI` holds a nil
+	//     `*client.Client`.
+	//   - In step 4, `newDockerEnv` fails with the same text, and the close path returns without a
+	//     panic (the call runs under `defer func(){ if r := recover(); r != nil { t.Fatal(r) } }()`).
+	//   - `newEngine("/tmp/ng/d.sock")` succeeds without connecting: the fake records no request, and
+	//     `Close` returns nil.
+	//   - `engine.go`'s imports (`go list -json` `Imports`) are only the moby `client`, `api` and
+	//     `errdefs` packages, `internal/dockerengine`, `internal/svcctl` and the standard library. No
+	//     production file in `internal/providers/nginx` imports `net/http` or any `net/http/...`
+	//     package. The existing nginx-provider TC-103 guard stays green unedited.
 }
 
-// nginx-docker-runtime TC-19: engineErr classifies real moby client errors as FR-4 requires
-// Owner WI 2.1. Type: integration. Requirements: FR-4, NFR-4.
+// nginx-docker-runtime TC-19: engineErr classifies real moby client errors by delivery, as FR-4
+// requires
+// Owner WI 2.1. Type: integration. Requirements: FR-4, NFR-4 (review F6, A-39).
 func TestEngineErrClassification(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-19 (WI 2.1)")
 
-	// Setup: Each condition is produced for real, never as a hand-built error value:
+	// Setup: Each condition is produced for real, never as a hand-built error value. Each call is made
+	// through `engineCall`, so its context carries `dockerengine.Track`. The test also keeps each
+	// call's `*Delivery` (it calls `Track` itself for the rows that read `Connected()`):
 	//   - **absent:** a path with no file;
 	//   - **refused:** a socket file whose listener was closed;
 	//   - **hung:** the fake in `hang` mode, called with a 200 ms context;
 	//   - **404:** inspect of an unknown name;
 	//   - **409:** kill of a stopped container;
-	//   - **500:** `fail5xx` on restart.
+	//   - **500:** `fail5xx` on restart;
+	//   - **dropped:** `dropAfterEffect("/restart")` on a running container: the fake applies the
+	//     restart, then closes the connection with no response.
 	// Steps:
 	//   1. Make the real moby call for each condition.
-	//   2. Pass each error to `engineErr`.
-	//   3. Pass each error to `engineReason(socket, err, timeout)`.
+	//   2. Pass each error, with its `Delivery`, to `engineErr`.
+	//   3. Pass the dropped row's error to `engineErr(err, nil)`.
+	//   4. Pass each error to `engineReason(socket, err, timeout)`.
+	//   5. Read `internal/providers/nginx/engine.go`.
 	// Expected:
-	//   - absent, refused, 404 and 409 give `errors.Is(err, svcctl.ErrNotStarted)`.
+	//   - absent, refused, 404 and 409 give `errors.Is(err, svcctl.ErrNotStarted)`. For absent and
+	//     refused, `Connected()` is false, read from the real moby call's `Delivery`.
 	//   - hung gives `errors.Is(err, context.DeadlineExceeded)` and not `ErrNotStarted`.
 	//   - 500 gives neither.
-	//   - The `engineReason` texts name the socket path for absent, refused and hung, and name the
-	//     timeout for hung. They never contain the Engine's raw HTTP body for a 5xx (it is logged, not
-	//     sent).
+	//   - **dropped (delivery unknown, F6).** `client.IsErrConnectionFailed(err)` is true for the raw
+	//     moby error, which is the reason the design cannot use it (A-39). `Connected()` is true.
+	//     `engineErr` gives an error that is neither `ErrNotStarted` nor a context error, so it is
+	//     possibly delivered. The fake's next inspect shows a new `State.Pid` and a later `StartedAt`:
+	//     the restart took effect.
+	//   - Step 3 (no `Delivery`) also gives an unwrapped error: a nil `d` is never read as "not
+	//     started".
+	//   - The `engineReason` texts name the socket path for absent, refused, hung and dropped, and name
+	//     the timeout for hung. They never contain the Engine's raw HTTP body for a 5xx (it is logged,
+	//     not sent).
+	//   - In step 5, `engine.go` contains no `IsErrConnectionFailed` and no `http.Status` identifier.
 }
 
 // nginx-docker-runtime TC-20: The fake Engine returns what the captured Engine returned for every
@@ -89,32 +116,40 @@ func TestFakeEngineMatchesCapturedFixtures(t *testing.T) {
 func TestDockerFixtureProvenanceAndScrub(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-21 (WI 2.1)")
 
-	// Setup: The directory listing and the README table.
+	// Setup: The directory listing of `testdata/docker/` (the `spike/` subdirectory excluded: it has
+	// its own README and its own scan, TC-S1 and TC-S9) and the README table.
 	// Steps:
 	//   1. Match the files to the README rows.
 	//   2. Scan every fixture.
 	// Expected:
 	//   - Every file has exactly one row, and every row names an existing file.
 	//   - Every row has an Engine version, image digest, command, date and HTTP status. `synthetic`
-	//     rows (rootless and userns info) say what was edited from which captured file.
-	//   - Once WI 2.1 is complete, no row is marked `UNCONFIRMED` except `proc-master.txt` (A-7,
-	//     confirmed by the live gate).
+	//     rows say what was edited from which captured file, or, for a fixture with no capture, which
+	//     source it was derived from:
+	//     - `info-rootless.json` and `info-userns.json`: edited from `info-rootful.json`;
+	//     - `start-dead.json` (F3, A-38): no capture; its source is moby `daemon/start.go`
+	//       `validateState`, status 409, message `container is marked for removal and cannot be
+	//       started`. The test checks that row's status is 409 and that the fixture's `message` equals
+	//       that text.
+	//   - Once WI 2.1 is complete, no row is marked `UNCONFIRMED`. The host's view of the master
+	//     (`proc-master.txt`) is a WI 1.4 readback under `spike/`, not a WI 2.1 fixture.
 	//   - The scan finds:
 	//     - no IPv4 literal outside `127.0.0.0/8`, `0.0.0.0`, `192.0.2.0/24`, `198.51.100.0/24` and
 	//       `203.0.113.0/24`;
 	//     - no IPv6 literal other than `::`, `::1` and `2001:db8::/32`;
 	//     - no absolute path outside `/srv/nginx`, `/etc/nginx`, `/usr/sbin`, `/usr/bin`, `/sbin`,
-	//       `/bin`, `/var/log/nginx`, `/var/cache/nginx`, `/run`, `/proc`, `/dev`, `/docker-entrypoint*`
-	//       and `/Users/devuser`;
+	//       `/bin`, `/var/log/nginx`, `/var/cache/nginx`, `/run`, `/proc`, `/dev`,
+	//       `/docker-entrypoint*` and `/Users/devuser`;
 	//     - no `NetworkSettings`, `GraphDriver`, `LogPath`, `ResolvConfPath`, `HostsPath` or
 	//       `HostnamePath` key;
-	//     - no `Config.Labels` key and no `HostConfig.LogConfig` key (the image's `maintainer` label
-	//       holds an email address);
+	//     - no `Config.Labels` key and no `HostConfig.LogConfig` key (the official image's `maintainer`
+	//       label holds an email address, which the `sensitive-scan` hook rejects);
 	//     - a `Config.Hostname`, where present, equal to the first 12 hex digits of the fixed
-	//       placeholder container ID;
-	//     - `Config.Env` keys only `PATH`, `NGINX_*`, `NJS_*`, `PKG_RELEASE` and `DYNPKG_RELEASE`, plus
-	//       the keys a `synthetic` row names (any other key means the capture used `-e`);
-	//     - no email address (`\w@\w`) in any fixture;
+	//       placeholder container ID, never a real container ID prefix;
+	//     - a `Config.Env` whose keys are only the official image's own: `PATH`, `NGINX_*`, `NJS_*`,
+	//       `PKG_RELEASE` and `DYNPKG_RELEASE`, plus the keys a `synthetic` row names. Any other key
+	//       means the capture container was started with `-e`, which the strategy forbids;
+	//     - no `@` between two word characters (an email address) anywhere in a fixture;
 	//     - a container `Name` that is always `/nginx` (or `/nginx-old-…` in the replacement fixture).
 }
 

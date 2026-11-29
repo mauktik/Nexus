@@ -3,8 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-37, TC-38, TC-39,
-// TC-40, TC-41, TC-42, TC-43, TC-44, TC-E6, TC-E7, TC-ERR14, TC-ERR15.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-37, TC-38, TC-39, TC-40, TC-41, TC-42,
+// TC-43, TC-44, TC-E6, TC-E7, TC-ERR14, TC-ERR15.
 // Owner work items: 3.1. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -204,11 +204,13 @@ func TestDockerPreflightDead(t *testing.T) {
 	//   1. Run `Preflight`.
 	// Expected:
 	//   - The result is `available`. `dead` maps to `failed` (FR-4), and FR-13 item 3 refuses only
-	//     `unknown` states other than `paused`.
-	//   - A later `start` fails with the Engine's error quoted.
-	//   - **BLOCKING (architecture inconsistency).** WI 3.1's test list says "dead, mapped to unknown,
-	//     is not [available]", which contradicts the FR-4 table in the same document. This case follows
-	//     the requirements. If the architect changes the mapping, this case's expected changes with it.
+	//     `unknown` states other than `paused`. This is WI 3.1's own list: "`paused` is available, and
+	//     `dead` (mapped to `failed`) is available" (F3).
+	//   - The binary check (`ContainerStatPath`) is skipped, because the container is not running.
+	//   - A later start fails with the Engine's error quoted. The fake answers the start with the
+	//     synthetic `start-dead.json` (409, A-38). `dockerController.Do(Start)` on the same fake gives
+	//     `errors.Is(err, svcctl.ErrNotStarted)`, with the fixture's `message` in the error text, read
+	//     from the fixture. The helper-level wording is TC-112.
 }
 
 // nginx-docker-runtime TC-E7: A container named with a leading slash, or by ID, gives a clean

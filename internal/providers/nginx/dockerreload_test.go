@@ -3,9 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-68, TC-69, TC-70,
-// TC-71, TC-E9, TC-ERR24, TC-ERR25, TC-ERR26, TC-ERR27, TC-ERR28, TC-ERR29,
-// TC-ERR30, TC-ERR31.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-59, TC-68, TC-69, TC-70, TC-71, TC-114,
+// TC-E9, TC-ERR24, TC-ERR25, TC-ERR26, TC-ERR27, TC-ERR28, TC-ERR29, TC-ERR30, TC-ERR31.
 // Owner work items: 4.2. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -203,8 +202,8 @@ func TestDockerReloadKillDeadline(t *testing.T) {
 	// the bound plus `reloadVerifyTimeout` plus slack.
 }
 
-// nginx-docker-runtime TC-ERR31: With the container stopped, toggles and enabled-site writes
-// refuse with nothing changed
+// nginx-docker-runtime TC-ERR31: With the container stopped, toggles and enabled-site writes refuse
+// with nothing changed
 // Owner WI 4.2. Type: integration. Requirements: OQ-1, A-20 (D-8).
 func TestDockerChangesRefusedWhileStopped(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-ERR31 (WI 4.2)")
@@ -219,4 +218,80 @@ func TestDockerChangesRefusedWhileStopped(t *testing.T) {
 	//   - Each is `dependency-unavailable` with "… a change is tested inside the running container, so
 	//     it is not made while the container is stopped; start nginx first; nothing was changed".
 	//   - Nothing is changed, and no exec is made.
+	//   - In every step, the refusal comes from `resolveMaster`'s own `Status` (F10, A-20): the fake's
+	//     calls log has exactly one inspect per action, and none after it. There is no separate
+	//     `requireRunning` inspect.
+}
+
+// nginx-docker-runtime TC-59: The longest docker path stays within the supervisor's bound
+// Owner WI 4.2. Type: integration. Requirements: NFR-2, NFR-3, A-26 (review F10; replaces the earlier formula check).
+func TestDockerLongestPathWithinBound(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-59 (WI 4.2)")
+
+	// Setup:
+	//   - Every timeout is scaled by `k = 0.05` from the defaults: `S = k × 30 s`, `T = k × 30 s`, `R =
+	//     k × 15 s`. The helper is run with those settings.
+	//   - The env is built by `newDockerEnv` on the fake socket. Its shared `dockerTarget`'s `eng` is
+	//     then wrapped by a test-only recording `engineAPI` that logs, for each call, the method, the
+	//     time it started and returned, and `ctx.Deadline()`. The test is in package `nginx`, so it can
+	//     wrap `e.docker.target`'s field after construction. The controller and the exec tester share
+	//     that target, so every Engine call is recorded, `ExecAttach` included.
+	//   - The fake delays its answers so that the Engine calls of each step together take 90% of the
+	//     step's bound, and every call still answers inside its own bound. Each identification step
+	//     splits 0.9 S over its inspects, each kill takes 0.9 S, and each test splits 0.9 T over its
+	//     exec sub-calls.
+	//   - An enabled site holds content A. Content B passes `-t`. The first `onHUP` keeps the old
+	//     generation (rejected). The second, after the restore, is confirmed.
+	// Steps:
+	//   1. Run `docker:update` to B, and time it with `time.Since`.
+	//   2. Compute `maxRuntime` and `helperSlack` from the scaled settings in docker mode and in host
+	//     mode, through the production functions.
+	//   3. Repeat step 1 with the container stopped (A-20).
+	// Expected:
+	//   - **Outcome.** The write fails `nginx-reload-failed`, the file is `sha256(A)` again, and the
+	//     rollback reload is `confirmed` (as TC-ERR27).
+	//   - **Call budget.** Grouping the recorded calls by deadline gives exactly these groups and no
+	//     other Engine call:
+	//     - identification 1: 2 inspects (the `Status` that pins the ID, then `validate`'s one
+	//       re-inspect of the namespace pin), both with the same deadline, at most S after the group's
+	//       first call;
+	//     - test 1 and test 2: `ExecCreate`, `ExecAttach` and the `ExecInspect` polls, each group with
+	//       one deadline at most T after its first call, and no inspect;
+	//     - each of the two kills: its own deadline, at most S;
+	//     - identification 2: 1 inspect (the `Status` by the pinned ID). `validate` makes none. So the
+	//       path makes 3 inspects in all.
+	//   - **Elapsed time.** The step-1 time is at most `k × (maxRuntime(defaults) − helperSlack)`,
+	//     which is 10.5 s at `k = 0.05`. The test computes the bound from the step-2 values, never as a
+	//     constant.
+	//   - In step 2, docker mode's `maxRuntime` equals host mode's for the same settings: docker mode
+	//     adds no time (A-26).
+	//   - Step 3 fails `dependency-unavailable` with nothing changed, and the recorded calls show no
+	//     inspect after `resolveMaster`'s `Status` (no separate `requireRunning`).
+}
+
+// nginx-docker-runtime TC-114: A kill HUP that is delivered and then dropped is verified, not
+// reported as not sent
+// Owner WI 4.2. Type: integration. Requirements: FR-4, FR-9, NFR-3 (F6, A-39).
+func TestDockerReloadKillDropped(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-114 (WI 4.2)")
+
+	// Setup: TC-68's setup, with `dropAfterEffect("/kill")`: the fake runs `onHUP` (which advances the
+	// lockstep `ProcReader` when fakenginx says the tree is valid) and then closes the connection with
+	// no answer.
+	//   - Subtest A: `docker:reload` on a valid tree.
+	//   - Subtest B: `docker:update` of an enabled site to content B that passes `-t`, with the dropped
+	//     kill's `onHUP` keeping the old generation (rejected), and the rollback reload's kill answered
+	//     normally and confirmed.
+	// Steps:
+	//   1. Run subtest A.
+	//   2. Run subtest B.
+	// Expected:
+	//   - Neither result contains "nothing was reloaded" or "could not run".
+	//   - The operation log has "the reload through docker failed after it started: …; verifying
+	//     whether nginx reloaded".
+	//   - Subtest A's verdict is `confirmed`, with `initExitCode` -1 (`noExitStatus`), and the
+	//     observation equals the `refClassify` result on the fixture.
+	//   - Subtest B fails `nginx-reload-failed`, the file is `sha256(A)` again, and exactly two `POST
+	//     kill?signal=HUP` were recorded: the rollback ran as for a sent reload. The rollback reload's
+	//     verdict is `confirmed`.
 }

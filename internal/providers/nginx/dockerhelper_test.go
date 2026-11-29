@@ -3,9 +3,9 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-47, TC-48, TC-49,
-// TC-50, TC-51, TC-52, TC-53, TC-54, TC-55, TC-56, TC-57, TC-59, TC-60, TC-85,
-// TC-E5, TC-E8, TC-E10, TC-ERR16, TC-ERR17, TC-ERR18, TC-ERR19, TC-ERR37.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-47, TC-48, TC-49, TC-50, TC-51, TC-52,
+// TC-53, TC-54, TC-55, TC-56, TC-57, TC-60, TC-85, TC-110, TC-111, TC-112, TC-E5, TC-E8, TC-E10,
+// TC-ERR16, TC-ERR17, TC-ERR18, TC-ERR19, TC-ERR37.
 // Owner work items: 3.2, 5.3. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -65,6 +65,10 @@ func TestDockerStartFailsWithLogs(t *testing.T) {
 	//   - The logs request has `tail=50` and both streams.
 	//   - The operation log holds exactly the last 50 fixture lines.
 	//   - Fetching the tail took no more than 5 s.
+	//   - **Cap and close (F9).** The byte length of the last 50 fixture lines, computed in the test,
+	//     exceeds `initOutputCap`, so the detail is cut. After the start returns, the fake's open
+	//     log-stream count is 0, and `runtime.NumGoroutine()` is back to its value before the start
+	//     (polled for at most 1 s).
 }
 
 // nginx-docker-runtime TC-50: A crash-looping container never reports a successful start
@@ -200,19 +204,6 @@ func TestDockerOneLaneAndAudit(t *testing.T) {
 	//     record carries `docker:`.
 }
 
-// nginx-docker-runtime TC-59: Default timeouts still bound every docker operation by the base
-// worst case
-// Owner WI 3.2. Type: unit. Requirements: NFR-2, A-26.
-func TestDockerMaxRuntimeUnchanged(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-59 (WI 3.2)")
-
-	// Setup: The default settings, in docker mode and in host mode.
-	// Steps:
-	//   1. Compute `maxRuntime` for each.
-	// Expected: Both equal `3*testTimeout + 2*stateTimeout + 2*reloadVerifyTimeout + 60s`, computed in
-	// the test, which is 240 s at the defaults.
-}
-
 // nginx-docker-runtime TC-60: Phase gates refuse unshipped docker features with nothing changed
 // Owner WI 3.2. Type: integration. Requirements: FR-12.
 func TestDockerPhaseGates(t *testing.T) {
@@ -226,29 +217,40 @@ func TestDockerPhaseGates(t *testing.T) {
 	//   4. Run `docker:add` with `whatIf`, and `docker:update` on the disabled site.
 	//   5. Run `docker:enable` on the already-enabled site, as the idempotent control.
 	// Expected:
-	//   - Steps 1 to 3 are `dependency-unavailable` with "reload verification is not yet supported
-	//     with runtime: docker; nothing was changed".
+	//   - Steps 1 to 3 are `dependency-unavailable` with "reload verification is not yet supported with
+	//     runtime: docker; nothing was changed".
 	//   - Step 4 is `dependency-unavailable` with "the shadow test is not yet supported with runtime:
-	//     docker; nothing was changed".
+	//     docker; nothing was changed". The refusal comes from the tester `newDockerShadowTester(dir,
+	//     in, out, e.docker)` returns in this phase, which `runAction` chose because `e.docker != nil`
+	//     (F4).
 	//   - Step 5 succeeds with `changed: false`. The idempotent path runs before the gate.
 	//   - Nothing is changed in any step.
 }
 
-// nginx-docker-runtime TC-85: Shadow-tester selection: docker on Linux, refusal elsewhere, the
-// host path unchanged
+// nginx-docker-runtime TC-85: Shadow-tester selection: docker on Linux, refusal elsewhere, the host
+// path unchanged
 // Owner WI 5.3. Type: unit. Requirements: FR-11, FR-12, NFR-1.
 func TestDockerShadowSelection(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-85 (WI 5.3)")
 
-	// Setup: A docker env and a host env.
+	// Setup: A docker env built by `newDockerEnv` on the fake socket, and a host env.
 	// Steps:
-	//   1. Call `newShadowTester(dir, in, out, e.docker)` for each env.
+	//   1. Call `newDockerShadowTester(dir, in, out, e.docker)` for the docker env.
+	//   2. Call `newShadowTester(dir, in, out)`, the base three-argument signature, for the host env.
+	//   3. Run a docker `whatIf` through `runAction`, and read which tester it used (the fake shadow
+	//     child's status, or the refusal text on non-Linux).
+	//   4. Check the signature at compile time: `var _ func(string, helperInput, io.Writer)
+	//     ShadowTester = newShadowTester`.
 	// Expected:
-	//   - On Linux, docker gives `dockerShadow` and host gives `shadowBin`.
-	//   - On other systems both give `noShadow`. A docker `whatIf` there fails with the existing
-	//     non-Linux shadow refusal text, nothing changed.
-	//   - The existing host shadow tests (`shadow_linux_test.go`, `shadow_other_test.go`) pass
-	//     unedited (TC-17).
+	//   - On Linux, step 1 gives a `dockerShadow` and step 2 gives `shadowBin`.
+	//   - On other systems step 1 gives `noShadow`, and a docker `whatIf` fails with the existing
+	//     "shadow tests need Linux" refusal, nothing changed. Step 2 gives the host's existing
+	//     non-Linux tester.
+	//   - In step 3, `runAction` used `newDockerShadowTester` because `e.docker != nil` (F4). The host
+	//     line `e.shadow = newShadowTester(dir, in, stdout)` is unchanged at the base text (a `git
+	//     diff` of that line against the base shows only added lines around it).
+	//   - Step 4 compiles. `shadow_other_test.go` (including line 31) and `shadow_linux_test.go` are
+	//     unedited (TC-17) and pass.
 }
 
 // nginx-docker-runtime TC-E5: Restart of a crash-looping container never takes the success path
@@ -376,4 +378,65 @@ func TestDockerShadowRefusedWhileStopped(t *testing.T) {
 	//   - Step 1 is `nginx-not-running` with `state: stopped`.
 	//   - Step 2 is `dependency-unavailable` with the OQ-1 change text.
 	//   - Nothing is changed, and no shadow child is started.
+}
+
+// nginx-docker-runtime TC-110: A start whose connection drops after the effect waits for the state,
+// as a tool that died after it started
+// Owner WI 3.2. Type: integration. Requirements: FR-4, FR-8 (F6, A-39).
+func TestDockerStartDroppedAfterEffect(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-110 (WI 3.2)")
+
+	// Setup: The fake is stopped, with `dropAfterEffect("/start")` and the `healthy` model. A second
+	// subtest uses `dropAfterEffect("/restart")` on a running container whose pretest passes.
+	// Steps:
+	//   1. Run `docker:start`.
+	//   2. Run `docker:restart` in the second subtest.
+	// Expected:
+	//   - Neither result says "did not complete" or "nothing was changed".
+	//   - The operation log has "failed after it started: …; waiting for the state" (the existing
+	//     `converge` line).
+	//   - Both end successful with `state: running` and `changed: true`, from the state the fake
+	//     reached, with the recorded exit status `-1` (`noExitStatus`).
+	//   - The fake recorded exactly one `POST` start (or restart): nothing was retried.
+}
+
+// nginx-docker-runtime TC-111: Each inspect in the docker convergence wait ends by the wait's own
+// deadline
+// Owner WI 3.2. Type: integration. Requirements: NFR-2, A-26 (F10).
+func TestDockerAwaitStateBoundedBySlowInspect(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-111 (WI 3.2)")
+
+	// Setup: Scaled timeouts: `stateTimeout` 2 s, `statePoll` as in production (250 ms). The fake is
+	// stopped. After the start, its model never reaches a stable `running` (`crashLoop`), and every
+	// inspect answers after `0.9 × stateTimeout`.
+	// Steps:
+	//   1. Run `docker:start`, timing from the `POST` start to the result.
+	// Expected:
+	//   - The result is `outcome-unknown`, with the last state the wait could read.
+	//   - The time from the `POST` start to the result is at most `stateTimeout + statePoll +
+	//     boundSlack`, with every value read from the settings under test.
+	//   - The fake's log shows no inspect whose request arrived after the wait's deadline. An inspect
+	//     cut at the deadline is closed by the client (the fake sees the connection close before it
+	//     answered).
+	//   - The helper was not stopped: the context of the whole operation is still live afterwards, so
+	//     the existing `ctx.Done()` branch was not the one taken.
+}
+
+// nginx-docker-runtime TC-112: A start of a dead container fails with the Engine's words and
+// nothing changed
+// Owner WI 3.2. Type: integration. Requirements: FR-8, FR-4 (F3, A-38).
+func TestDockerStartDeadRefused(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-112 (WI 3.2)")
+
+	// Setup: The fake reports `dead` and answers a start with `start-dead.json` (409).
+	// Steps:
+	//   1. Run `docker:start`.
+	// Expected:
+	//   - It fails `dependency-unavailable` with the existing `converge` wording, "start of nginx
+	//     through docker did not complete: ", followed by text that contains the fixture's `message`.
+	//     The detail is compared with the string the existing `converge` format produces for that
+	//     error, built in the test, so the test does not depend on whether the text ends "nothing was
+	//     changed" (see open item N-6).
+	//   - No pretest exec runs, because the container is not running (FR-8).
+	//   - Nothing is changed. The fake is still `dead`, and it recorded one `POST` start.
 }

@@ -3,8 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-74, TC-75, TC-76,
-// TC-77, TC-ERR32.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-74, TC-75, TC-76, TC-77, TC-115,
+// TC-ERR32.
 // Owner work items: 5.1. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -103,4 +103,36 @@ func TestJoinContainerErrorsNamed(t *testing.T) {
 	//     namespace: invalid argument", "setns into the container's network namespace: invalid argument"
 	//     and "… UTS namespace: bad file descriptor".
 	//   - The goroutine exits without unlocking.
+}
+
+// nginx-docker-runtime TC-115: The shipped joinContainer joins a real official-image container 100
+// times
+// Owner WI 5.1. Type: integration (T0-root, real container). Requirements: CON-6, FR-11 (step 2), OQ-3, A-1, A-3 (F5).
+func TestJoinRealContainer(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-115 (WI 5.1)")
+
+	// Setup:
+	//   - Runs only when `NEXUS_NGINX_JOIN_PID` is set. With it unset it skips, saying which variable
+	//     is missing. With `NEXUS_NGINX_JOIN_REQUIRED=1` a missing variable or a non-root run fails
+	//     instead of skipping.
+	//   - `NEXUS_NGINX_JOIN_PID` is the container's `State.Pid`, and `NEXUS_NGINX_JOIN_HOSTNAME` its
+	//     `Config.Hostname`, both from `docker inspect` (TC-78's harness step).
+	//   - Before the loop, read the container's `/proc/1/mountinfo` through
+	//     `/proc/<pid>/root/proc/1/mountinfo`, and hash it.
+	// Steps:
+	//   1. Open `/proc/<pid>/ns/{mnt,net,uts}` (`O_RDONLY|O_CLOEXEC`).
+	//   2. 100 times, on a fresh goroutine that calls `runtime.LockOSThread()` and never unlocks, call
+	//     the shipped `joinContainer`, then check the UTS hostname, the `ID=` line of
+	//     `/etc/os-release`, and an HTTP `HEAD /` to `127.0.0.1:80`.
+	//   3. On one more fresh locked goroutine, join, then `os.Readlink("/proc/self")`.
+	//   4. Read and hash the container's `/proc/1/mountinfo` again.
+	// Expected:
+	//   - All 100 joins return nil, with zero `EINVAL`.
+	//   - Each hostname equals `NEXUS_NGINX_JOIN_HOSTNAME`. Each `ID=` equals the value the image's own
+	//     `/etc/os-release` holds, read through `/proc/<pid>/root/etc/os-release` before the loop. Each
+	//     `HEAD /` answers with a `Server: nginx` header.
+	//   - Step 3 fails with `ENOENT` (A-3).
+	//   - Step 4's hash equals the one taken before the loop.
+	//   - The test process's own `/proc/self/ns/mnt` is unchanged afterwards (read on a fresh locked
+	//     goroutine).
 }

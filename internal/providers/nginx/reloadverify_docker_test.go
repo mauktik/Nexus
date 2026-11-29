@@ -3,8 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-64, TC-65, TC-66,
-// TC-67, TC-ERR20, TC-ERR21, TC-ERR22, TC-ERR23.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-64, TC-65, TC-66, TC-67, TC-113,
+// TC-ERR20, TC-ERR21, TC-ERR22, TC-ERR23.
 // Owner work items: 4.1. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -23,8 +23,8 @@ func TestValidateMasterHostPolicyUnchanged(t *testing.T) {
 
 	// Setup: Every case of the existing `TestValidateMasterRefuses`, and one accepted host master.
 	// Steps:
-	//   1. Run `ValidateMaster(r, pid, nginx)` and `validateMaster(r, pid, nginx, hostMasterPolicy)`
-	//     on each case.
+	//   1. Run `ValidateMaster(r, pid, nginx)` and `validateMaster(context.Background(), r, pid, nginx,
+	//     hostMasterPolicy)` on each case.
 	//   2. Run the existing `TestValidateMasterRefuses` unedited.
 	// Expected:
 	//   - Both calls return equal `Master` values and byte-equal error strings for every case.
@@ -33,25 +33,28 @@ func TestValidateMasterHostPolicyUnchanged(t *testing.T) {
 	//     func(ProcReader, int, string) (Master, error) = ValidateMaster`.
 }
 
-// nginx-docker-runtime TC-65: The docker policy accepts the container's nginx master in its own
-// PID namespace
+// nginx-docker-runtime TC-65: The docker policy accepts the container's nginx master in its own PID
+// namespace
 // Owner WI 4.1. Type: unit. Requirements: FR-9, ASM-1, CON-8.
 func TestDockerMasterAccepted(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-65 (WI 4.1)")
 
 	// Setup:
 	//   - A fake `ProcReader`: PID 1 is in `pid:[4026531836]`. The master (the fake Engine's
-	//     `State.Pid`) is in `pid:[4026532501]`, has exe `/usr/sbin/nginx`, the title from the
-	//     `proc-master.txt` fixture, and uid 0.
+	//     `State.Pid`) is in `pid:[4026532501]`, and has uid 0. Its exe link text and its title are
+	//     read from WI 1.4's readback `testdata/docker/spike/proc-master.txt` (the `exe=` and
+	//     `cmdline=` lines), never typed in.
 	//   - The fake Engine is running with the same Pid and a stable `StartedAt`.
 	// Steps:
-	//   1. Call `validate(r, pid, "/usr/sbin/nginx")`.
+	//   1. Call `validate(ctx, r, pid, "/usr/sbin/nginx")` with a live context.
 	//   2. Call it again in the same operation.
 	// Expected:
 	//   - Both calls return `Master{PID: State.Pid, StartTicks: <the fixture's>}`.
 	//   - The first call reads `PIDNamespace(State.Pid)` and inspects again, with the same Pid and
-	//     `StartedAt` (the fake's calls log shows that second inspect).
-	//   - The second call does not re-pin: there is no further namespace read of a new PID.
+	//     `StartedAt` (the fake's calls log shows that second inspect), using the caller's context
+	//     (F7).
+	//   - The second call makes no inspect and no namespace read of a new PID (F10): the fake's calls
+	//     log has no request between the two returns.
 }
 
 // nginx-docker-runtime TC-66: A container sharing the host PID namespace is accepted
@@ -77,8 +80,10 @@ func TestDockerMasterDeletedExe(t *testing.T) {
 	// Expected:
 	//   - Step 1 is accepted.
 	//   - Step 2 is refused with the exe refusal.
-	//   - No inode fallback is attempted: no `/proc/<pid>/root` read is recorded (A-7 holds until the
-	//     live gate).
+	//   - No inode fallback is attempted: no `/proc/<pid>/root` read is recorded. A-7 is `confirmed` by
+	//     WI 1.4 (TC-S2), so the link comparison is the one shipped. If TC-S2 ever reads `falsified`,
+	//     WI 4.1 reopens and this case is rewritten for the device and inode comparison before the code
+	//     is (F13).
 }
 
 // nginx-docker-runtime TC-ERR20: The docker master policy refuses a wrong exe, a wrong title, or
@@ -142,4 +147,24 @@ func TestDockerMasterNoPID(t *testing.T) {
 	//   - The refusal is "the container nginx reports no main pid (0)", giving
 	//     `dependency-unavailable`, never `outcome-unknown`.
 	//   - The host text "the init system reports no main pid" does not appear.
+}
+
+// nginx-docker-runtime TC-113: The namespace pin's inspect honours the caller's context
+// Owner WI 4.1. Type: integration. Requirements: FR-9, NFR-2 (F7).
+func TestDockerMasterPinHonoursContext(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-113 (WI 4.1)")
+
+	// Setup: TC-65's setup. The fake has `hangPath` on inspect by ID, so the pin's re-inspect never
+	// answers. `stateTimeout` is 10 s, far above the test's bounds.
+	// Steps:
+	//   1. Call `validate(ctx, …)` with a context cancelled 100 ms after the call starts.
+	//   2. Call `validate(ctx, …)` with a context already cancelled.
+	//   3. Call `hostMasterPolicy.wantNS` with a cancelled context.
+	// Expected:
+	//   - Step 1 returns within `100ms + boundSlack` with an error for which `errors.Is(err,
+	//     context.Canceled)` holds. The target's own `stateTimeout` is not what ended it.
+	//   - Step 2 returns at once with the same class. No namespace is pinned, so a later call with a
+	//     live context pins afresh.
+	//   - Step 3 ignores the context and returns PID 1's namespace, as the base does.
+	//   - The fake sees the hung connection closed by the client in steps 1 and 2.
 }

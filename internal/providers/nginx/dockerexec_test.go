@@ -3,8 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-30, TC-31, TC-32,
-// TC-33, TC-34, TC-35, TC-36, TC-E3, TC-E4, TC-ERR11, TC-ERR12, TC-ERR13.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-30, TC-31, TC-32, TC-33, TC-34, TC-35,
+// TC-36, TC-109, TC-E3, TC-E4, TC-ERR11, TC-ERR12, TC-ERR13.
 // Owner work items: 2.3. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -42,16 +42,18 @@ func TestExecRequestAndEnvironment(t *testing.T) {
 func TestExecValidInvalid(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-31 (WI 2.3)")
 
-	// Setup: A temp `includeDir` that the exec hook's fakenginx reads, holding a valid site, and then
-	// a site containing `INVALID`.
+	// Setup: A temp `includeDir` that the exec hook's fakenginx reads, holding a valid site, and then a
+	// site containing `INVALID`.
 	// Steps:
 	//   1. Run `Test` on the valid tree.
 	//   2. Run `Test` on the invalid tree.
 	// Expected:
-	//   - Step 1 gives `Valid: true`, with output containing fakenginx's "syntax is ok" line, and a
-	//     nil error.
+	//   - Step 1 gives `Valid: true`, with output containing fakenginx's "syntax is ok" line, and a nil
+	//     error.
 	//   - Step 2 gives `Valid: false`, with output containing `unknown directive "INVALID"`, and a nil
 	//     error. An invalid configuration is a result, not an error.
+	//   - After each step the fake's open hijacked-connection count is 0 (F9, TC-109).
+	//   - Neither step sends an inspect of its own: `Env` comes from the target's last inspect (F10).
 }
 
 // nginx-docker-runtime TC-32: The exit code comes from ExecInspect, which is polled while it
@@ -106,6 +108,7 @@ func TestExecVersionAndCache(t *testing.T) {
 	//     fixture text.
 	//   - Step 3 makes a second exec, and the new value is returned.
 	//   - Step 4 passes.
+	//   - After steps 1 and 3 the fake's open hijacked-connection count is 0 (F9).
 }
 
 // nginx-docker-runtime TC-35: A timed-out exec is killed only after its identity is checked
@@ -119,10 +122,13 @@ func TestExecTimeoutKill(t *testing.T) {
 	//   1. Run `Test` and time it.
 	// Expected:
 	//   - The error is `dependency-unavailable`-classed, with "nginx -t did not finish within 500ms".
-	//   - The stream is closed: the fake sees the hijacked connection close.
+	//   - The stream is closed: the fake sees the hijacked connection close, and its open count is 0
+	//     before the post-bound `ExecInspect` (F9).
 	//   - One `ExecInspect` is made after the bound, and `kill` is called with the hung subprocess's
 	//     real PID and the identity `{PID namespace of the container master, exe container.nginx,
-	//     cmdline "<nginx> -t"}`.
+	//     cmdline "<nginx> -t"}`. The exe is compared in the link form that WI 1.4's `exec-pid.txt`
+	//     recorded for an exec'd process (A-7, F13). The master namespace comes from the target's last
+	//     inspect, with no new inspect.
 	//   - The elapsed time is below `500ms + 5s + boundSlack`.
 	//   - After the test closes the hook, no fakenginx process is left (`fakeProcesses`).
 }
@@ -220,4 +226,31 @@ func TestExecAttachInspectFailure(t *testing.T) {
 	// Steps:
 	//   1. Call `Test` in each subtest.
 	// Expected: Both return a non-nil error, not a `Valid` verdict.
+}
+
+// nginx-docker-runtime TC-109: The exec tester closes its hijacked stream and joins its copy
+// goroutine on every path
+// Owner WI 2.3. Type: integration. Requirements: FR-6, NFR-6, NFR-2 (F9).
+func TestExecClosesStreamOnEveryPath(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-109 (WI 2.3)")
+
+	// Setup: The fake, with its open hijacked-connection counter. One subtest per outcome:
+	//   - valid (`-t`, exit 0) and invalid (exit 1);
+	//   - `Version` (`-v`);
+	//   - a hanging exec past `testTimeout` (500 ms), with an injected `kill`;
+	//   - `ExecCreate` 409 (stopped);
+	//   - `ExecInspect` answering 500 after the stream ends;
+	//   - the stream reader closed by the fake mid-frame.
+	// Steps:
+	//   1. Record `runtime.NumGoroutine()`.
+	//   2. Run the subtest's call.
+	//   3. Read the fake's open hijacked-connection count, then `runtime.NumGoroutine()`, each polled
+	//     for at most 1 s.
+	// Expected:
+	//   - The open count is 0 after every subtest, read from the fake (a connection counts as closed
+	//     when the server reads EOF on it).
+	//   - `runtime.NumGoroutine()` is back to its step-1 value, within that drain.
+	//   - For the hanging exec, the stream is closed before the post-bound `ExecInspect` is sent (the
+	//     fake's timestamps).
+	//   - The fake's own `t.Cleanup` check passes, so it never reports a leaked stream.
 }

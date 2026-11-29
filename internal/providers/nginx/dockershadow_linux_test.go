@@ -3,9 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-79, TC-80, TC-81,
-// TC-82, TC-83, TC-84, TC-ERR33, TC-ERR34, TC-ERR35, TC-ERR36, TC-ERR38, TC-
-// ERR39.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-79, TC-80, TC-81, TC-82, TC-83, TC-84,
+// TC-117, TC-ERR33, TC-ERR34, TC-ERR35, TC-ERR36, TC-ERR38, TC-ERR39.
 // Owner work items: 5.2, 5.3. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -226,4 +225,31 @@ func TestDockerShadowReplaced(t *testing.T) {
 	// Expected:
 	//   - `dependency-unavailable` with both IDs, and nothing changed.
 	//   - No `/proc/<pid>/ns/*` was opened.
+}
+
+// nginx-docker-runtime TC-117: No file descriptor above 2 reaches the image's nginx in the docker
+// shadow
+// Owner WI 5.3. Type: integration (T0-root). Requirements: FR-11, CON-4 (F12, D-7).
+func TestDockerShadowFdHygiene(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-117 (WI 5.3)")
+
+	// Setup:
+	//   - TC-82's fake container, whose `/usr/sbin/nginx` is a copy of the test binary. Its `TestMain`
+	//     probe (TC-82) also lists `/proc/self/fd` when it runs as `[nginx, -t]` in a root holding
+	//     `/.nexus-capprobe`, and prints one `fds:` line with the numbers in ascending order. The fresh
+	//     procfs makes the list readable. The probe reads the list with `os.ReadDir`, and drops the fd
+	//     that `ReadDir` itself opens, which it learns with `fstat` on the directory handle.
+	//   - The helper is run with extra fds of its own open without `O_CLOEXEC` (a host directory and a
+	//     pipe), opened with `syscall.Open` in the test, so a leak would show.
+	// Steps:
+	//   1. Run `docker:add` with `whatIf`.
+	//   2. Read the probe's `fds:` line.
+	// Expected:
+	//   - The line is exactly `fds: 0 1 2`.
+	//   - The verdict is `valid: true`, so the status `exec` line was written before the exec, and the
+	//     helper saw EOF on fd 3.
+	//   - The fake container's `/proc/1/mountinfo` is unchanged (as TC-81).
+	//   The architecture says the fakenginx that the shadow runs records `/proc/self/fd`. fakenginx has
+	//   no such record and no WI modifies `testdata/fakenginx`, so this case uses the TC-82 probe
+	//   instead (open item N-7).
 }

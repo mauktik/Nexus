@@ -3,8 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-23, TC-24, TC-25,
-// TC-26, TC-27, TC-28, TC-29, TC-ERR7, TC-ERR8, TC-ERR9, TC-ERR10.
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-23, TC-24, TC-25, TC-26, TC-27, TC-28,
+// TC-29, TC-107, TC-108, TC-ERR7, TC-ERR8, TC-ERR9, TC-ERR10.
 // Owner work items: 2.2. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -205,5 +205,52 @@ func TestDockerControllerNoSocket(t *testing.T) {
 	// Setup: An absent socket path, then a refused one.
 	// Steps:
 	//   1. Call `Status` and `Do(Start)` with each.
-	// Expected: Every call returns `ErrNotStarted`, and the message names the socket.
+	// Expected:
+	//   - Every call returns `ErrNotStarted`, and the message names the socket.
+	//   - The classification comes from the call's `Delivery` (no connection was obtained), not from
+	//     `client.IsErrConnectionFailed` (F6, A-39).
+	//   - The dropped-connection counterpart is TC-107.
+}
+
+// nginx-docker-runtime TC-107: A connection dropped after the effect is possibly delivered for
+// every controller action
+// Owner WI 2.2. Type: integration. Requirements: FR-4, NFR-4 (F6, A-39).
+func TestDockerControllerDroppedAfterEffect(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-107 (WI 2.2)")
+
+	// Setup: A pinned target on the fake. One subtest per action, each with `dropAfterEffect` on its
+	// path:
+	//   - `Start` on a stopped container (`/start`);
+	//   - `Stop` on a running one (`/stop`);
+	//   - `Restart` on a running one (`/restart`);
+	//   - `Reload` on a running one (`/kill`, with an `onHUP` that counts).
+	// Steps:
+	//   1. Call `Do(action)`.
+	//   2. Inspect the fake afterwards.
+	// Expected:
+	//   - Every call returns an error that is neither `errors.Is(err, svcctl.ErrNotStarted)` nor a
+	//     context error, so the callers take the "failed after it started" path.
+	//   - The fake shows each effect: running after `Start`, stopped after `Stop`, a new `Pid` after
+	//     `Restart`, and `onHUP` called once for `Reload`.
+	//   - The operation log line for each call says the outcome is unknown (the connection closed with
+	//     no answer), not "not sent".
+}
+
+// nginx-docker-runtime TC-108: A start of a dead container is refused by the Engine and not
+// delivered
+// Owner WI 2.2. Type: integration. Requirements: FR-4, NFR-4 (F3, A-38).
+func TestDockerStartDeadConflict(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-108 (WI 2.2)")
+
+	// Setup: The fake reports `State.Status: dead` and answers a start with the synthetic
+	// `start-dead.json` (409).
+	// Steps:
+	//   1. Call `Status`.
+	//   2. Call `Do(Start)`.
+	// Expected:
+	//   - Step 1 maps to `failed` (FR-4 table).
+	//   - Step 2 gives `errors.Is(err, svcctl.ErrNotStarted)`, and the error text contains the
+	//     fixture's `message` ("container is marked for removal and cannot be started"), read from the
+	//     fixture, not typed.
+	//   - The fake's state is unchanged (still `dead`).
 }
