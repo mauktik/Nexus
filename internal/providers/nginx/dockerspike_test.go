@@ -3,384 +3,1738 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-S1, TC-S2, TC-S3, TC-S4, TC-S5, TC-S6,
-// TC-S7, TC-S8, TC-S9, TC-S10, TC-S11, TC-S13,
-// TC-118, TC-119, TC-124, TC-125.
-// Owner work items: 1.4, 2.3, 5.1, 5.2. Each test's body comment is the case's
-// Setup, Steps and Expected; the owning developer writes the
-// test from it once the symbols it names exist and deletes the t.Skip
-// line. An un-skipped passing test is the GREEN signal (test-strategy.md,
-// RED Stub Style).
+// planning/nginx-docker-runtime/test-cases.md TC-S1 to TC-S11, TC-S13 and
+// TC-124 (WI 1.4), and the stubs of TC-118 (WI 5.1), TC-119 (WI 2.3) and
+// TC-125 (WI 5.2). WI 1.4 removed its skips; the other owners write their
+// tests from the stubs' body comments and delete their t.Skip lines. An
+// un-skipped passing test is the GREEN signal (test-strategy.md, RED Stub
+// Style).
+//
+// The spike's T0 half: everything here reads committed files, so it runs on
+// every platform without root or an Engine. The verdicts are recomputed
+// from the readbacks under testdata/docker/spike/ by WI 1.4's rules, and the
+// README's verdicts are compared with them, never the other way round.
 
 package nginx
 
-import "testing"
+import (
+	"bytes"
+	"debug/elf"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const (
+	spikeDirRel = "testdata/docker/spike"
+	// spikeDiagReadback is the diagnostic confine run without Pdeathsig. It
+	// has a provenance header and a README row and is scrubbed like the
+	// others, but it gates nothing (README.md, "Diagnostic").
+	spikeDiagReadback = "confine-no-pdeathsig.txt"
+	tmpfsMagic        = 0x01021994 // TMPFS_MAGIC, statfs(2)
+)
+
+var (
+	spikeReadbacks   = []string{"env.txt", "proc-master.txt", "exec-pid.txt", "join.txt", "confine.txt", "devino.txt", "tmpfs.txt"}
+	spikeHeaderKeys  = []string{"host-kind", "kernel", "engine", "runc", "image-digest", "date", "command"}
+	spikeAssumptions = []string{"A-1", "A-3", "A-4", "A-5", "A-7", "A-9", "A-27", "A-28", "A-40", "A-41", "A-43", "A-44", "A-45", "A-46", "A-47"}
+	// spikeDiagAssumptions are the ones the diagnostic run recomputes: those
+	// that read confine.txt.
+	spikeDiagAssumptions = []string{"A-3", "A-5", "A-40", "A-41", "A-43", "A-44", "A-45", "A-46", "A-47"}
+	spikePlaceholderID   = strings.Repeat("0123456789abcdef", 4)
+	spikePlaceholderHost = spikePlaceholderID[:12]
+	// spikeHashKeys are tmpfs.txt's sha256 values, the only 64-hex strings
+	// besides the placeholder and the image digest.
+	spikeHashKeys = []string{"ctr_mountinfo_before", "ctr_mountinfo_after", "host_mountinfo_before", "host_mountinfo_after", "tree_before", "tree_after"}
+)
+
+// spikeGateTable is the architecture's "Entry gates from the contract
+// spike" (Phases), with D-13's rows.
+var spikeGateTable = []struct {
+	wi          string
+	assumptions []string
+}{
+	{"2.3", []string{"A-7", "A-9"}},
+	{"4.1", []string{"A-7", "A-9"}},
+	{"5.1", []string{"A-1", "A-3", "A-43"}},
+	{"5.2", []string{"A-1", "A-3", "A-4", "A-5", "A-27", "A-28", "A-40", "A-41", "A-43", "A-44", "A-45", "A-46", "A-47"}},
+}
+
+type spikeFile struct {
+	header map[string]string
+	kv     map[string]string
+	errors []string
+	lines  []string
+}
+
+type spikeData struct {
+	files  map[string]*spikeFile
+	readme string
+	load   []string // problems found while loading
+}
+
+type spikeVerdict struct {
+	status string // confirmed, falsified, not-exercised or invalid
+	why    []string
+}
+
+func (v spikeVerdict) String() string {
+	if len(v.why) == 0 {
+		return v.status
+	}
+	return v.status + " (" + strings.Join(v.why, "; ") + ")"
+}
+
+func spikeDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.Abs(spikeDirRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// spikeModuleRoot is the directory of go.mod above the package.
+func spikeModuleRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("no go.mod above the package")
+		}
+		dir = parent
+	}
+}
+
+// spikeToolchain is the module's toolchain: go.mod's toolchain line, else
+// "go" plus its go line.
+func spikeToolchain(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(spikeModuleRoot(t), "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var goLine string
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "toolchain" {
+			return f[1]
+		}
+		if len(f) == 2 && f[0] == "go" {
+			goLine = "go" + f[1]
+		}
+	}
+	if goLine == "" {
+		t.Fatal("go.mod has neither a toolchain nor a go line")
+	}
+	return goLine
+}
+
+func parseSpikeFile(b []byte) *spikeFile {
+	f := &spikeFile{header: map[string]string{}, kv: map[string]string{}}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "# "); ok {
+			if k, v, ok := strings.Cut(rest, ":"); ok {
+				f.header[k] = strings.TrimSpace(v)
+			}
+			continue
+		}
+		f.lines = append(f.lines, line)
+		k, v, _ := strings.Cut(line, "=")
+		if k == "error" {
+			f.errors = append(f.errors, v)
+			continue
+		}
+		f.kv[k] = v
+	}
+	return f
+}
+
+// loadSpike reads the readbacks, the diagnostic readback when present, and
+// README.md.
+func loadSpike(dir string) *spikeData {
+	d := &spikeData{files: map[string]*spikeFile{}}
+	for _, name := range append(slices.Clone(spikeReadbacks), spikeDiagReadback) {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			if name != spikeDiagReadback {
+				d.load = append(d.load, fmt.Sprintf("%s: missing readback (%v)", name, err))
+			}
+			continue
+		}
+		d.files[name] = parseSpikeFile(b)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "README.md"))
+	if err != nil {
+		d.load = append(d.load, fmt.Sprintf("README.md: %v", err))
+	}
+	d.readme = string(b)
+	return d
+}
+
+// v is file's value of key, or a marker that fails every comparison.
+func (d *spikeData) v(file, key string) string {
+	f := d.files[file]
+	if f == nil {
+		return "<no " + file + ">"
+	}
+	v, ok := f.kv[key]
+	if !ok {
+		return "<missing>"
+	}
+	return v
+}
+
+// withConfine is d with confine.txt's body replaced by the named file's.
+func (d *spikeData) withConfine(name string) *spikeData {
+	c := &spikeData{files: map[string]*spikeFile{}, readme: d.readme}
+	for k, f := range d.files {
+		c.files[k] = f
+	}
+	c.files["confine.txt"] = d.files[name]
+	return c
+}
+
+// spikeTable returns the rows of the README table whose header's first
+// cell is first, as trimmed cells with backticks removed.
+func spikeTable(readme, first string) [][]string {
+	var rows [][]string
+	in := false
+	for _, line := range strings.Split(readme, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") {
+			in = false
+			continue
+		}
+		cells := strings.Split(strings.Trim(line, "|"), "|")
+		for i := range cells {
+			cells[i] = strings.Trim(strings.TrimSpace(cells[i]), "`")
+		}
+		switch {
+		case !in && cells[0] == first:
+			in = true
+		case in && strings.HasPrefix(cells[0], "---"):
+		case in:
+			rows = append(rows, cells)
+		}
+	}
+	return rows
+}
+
+// ---- TC-S1: provenance ----
+
+func spikeProvenanceProblems(d *spikeData) []string {
+	p := slices.Clone(d.load)
+	rows := spikeTable(d.readme, "File")
+	names := slices.Clone(spikeReadbacks)
+	if d.files[spikeDiagReadback] != nil {
+		names = append(names, spikeDiagReadback)
+	}
+	for _, name := range names {
+		f := d.files[name]
+		if f == nil {
+			continue
+		}
+		for _, k := range spikeHeaderKeys {
+			if f.header[k] == "" {
+				p = append(p, fmt.Sprintf("%s: header %s is missing or empty", name, k))
+			}
+		}
+		if hk := f.header["host-kind"]; hk != "harness-nested" && hk != "real-host" {
+			p = append(p, fmt.Sprintf("%s: header host-kind %q is neither harness-nested nor real-host", name, hk))
+		}
+		var mine [][]string
+		for _, r := range rows {
+			if r[0] == name {
+				mine = append(mine, r)
+			}
+		}
+		if len(mine) != 1 {
+			p = append(p, fmt.Sprintf("README.md: %d provenance rows for %s, want 1", len(mine), name))
+			continue
+		}
+		r := mine[0]
+		if len(r) != 8 {
+			p = append(p, fmt.Sprintf("README.md: the provenance row of %s has %d cells, want 8", name, len(r)))
+			continue
+		}
+		for i, k := range []string{"host-kind", "kernel", "engine", "runc", "image-digest", "command", "date"} {
+			if r[i+1] != f.header[k] {
+				p = append(p, fmt.Sprintf("README.md: %s's %s is %q, its header's is %q", name, k, r[i+1], f.header[k]))
+			}
+		}
+		if f.header["image-digest"] != d.v("env.txt", "image_digest") {
+			p = append(p, fmt.Sprintf("%s: header image-digest %s is not env.txt's image_digest %s", name, f.header["image-digest"], d.v("env.txt", "image_digest")))
+		}
+	}
+	if so := d.v("env.txt", "security_options"); strings.Contains(so, "name=rootless") || strings.Contains(so, "name=userns") {
+		p = append(p, fmt.Sprintf("env.txt security_options=%s: the spike did not run on a rootful Engine without userns-remap", so))
+	}
+	if r := d.v("env.txt", "runc"); r == "" || strings.HasPrefix(r, "<") {
+		p = append(p, "env.txt runc is empty: the Engine's runtime is not runc")
+	}
+	if aa := d.v("env.txt", "apparmor"); aa != "Y" && aa != "N" && aa != "absent" {
+		p = append(p, fmt.Sprintf("env.txt apparmor=%s, want Y, N or absent", aa))
+	}
+	return p
+}
+
+// spikeExtraFileProblems reports files beside the readbacks that the
+// format does not have: D-12's procfs.txt above all.
+func spikeExtraFileProblems(dir string) []string {
+	var p []string
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if n == "procfs.txt" {
+			p = append(p, "procfs.txt: D-12's readback is present; D-13 replaced it with confine.txt")
+			continue
+		}
+		if strings.HasSuffix(n, ".txt") && !slices.Contains(spikeReadbacks, n) && n != spikeDiagReadback {
+			p = append(p, fmt.Sprintf("%s: not a readback of the format", n))
+		}
+	}
+	return p
+}
+
+// ---- verdicts (TC-S2 to TC-S6, TC-S13) ----
+
+type spikeCheck struct {
+	d   *spikeData
+	why []string
+}
+
+func (c *spikeCheck) failf(format string, a ...any) { c.why = append(c.why, fmt.Sprintf(format, a...)) }
+
+// is requires file's key to be want.
+func (c *spikeCheck) is(file, key, want string) {
+	if got := c.d.v(file, key); got != want {
+		c.failf("%s %s=%s, want %s", file, key, got, want)
+	}
+}
+
+// same requires file's key to equal other's oKey.
+func (c *spikeCheck) same(file, key, other, oKey string) {
+	got, want := c.d.v(file, key), c.d.v(other, oKey)
+	if got != want || strings.HasPrefix(want, "<") {
+		c.failf("%s %s=%s, want %s's %s %s", file, key, got, other, oKey, want)
+	}
+}
+
+func (c *spikeCheck) verdict() spikeVerdict {
+	if len(c.why) == 0 {
+		return spikeVerdict{status: "confirmed"}
+	}
+	return spikeVerdict{status: "falsified", why: c.why}
+}
+
+func spikeHex(s string) (uint64, bool) {
+	n, err := strconv.ParseUint(s, 16, 64)
+	return n, err == nil
+}
+
+func spikeCSV(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, ",")
+}
+
+// standLive checks that the stand-in was a live exec of exec_path when the
+// probe read it: a child that died before its execve is a zombie whose
+// other readings are not those of the exec'd process.
+func (c *spikeCheck) standLive() {
+	st, exe, want := c.d.v("confine.txt", "stand_state"), c.d.v("confine.txt", "stand_exe"), c.d.v("exec-pid.txt", "exec_path")
+	if strings.HasPrefix(st, "Z") || strings.HasPrefix(st, "X") || strings.HasPrefix(st, "<") || (exe != want && exe != want+" (deleted)") {
+		c.failf("confine.txt stand_state=%s, stand_exe=%s: the forked stand-in did not reach its execve of %s, so its readings are not an exec'd process's", st, exe, want)
+	}
+}
+
+// aaExercised is A-46's condition: AppArmor is on and the container has a
+// profile.
+func aaExercised(d *spikeData) bool {
+	p := d.v("proc-master.txt", "apparmor_profile")
+	return d.v("env.txt", "apparmor") == "Y" && p != "" && p != "unconfined" && !strings.HasPrefix(p, "<")
+}
+
+// spikeVerdicts recomputes every assumption's verdict from the readbacks.
+func spikeVerdicts(d *spikeData, toolchain string) map[string]spikeVerdict {
+	v := map[string]spikeVerdict{}
+	const pm, ep, jn, cf, dv, tf, env = "proc-master.txt", "exec-pid.txt", "join.txt", "confine.txt", "devino.txt", "tmpfs.txt", "env.txt"
+	check := func() *spikeCheck { return &spikeCheck{d: d} }
+
+	// A-7 (TC-S2).
+	c := check()
+	if exe := d.v(pm, "exe"); exe != "/usr/sbin/nginx" && exe != "/usr/sbin/nginx (deleted)" {
+		c.failf("%s exe=%s, want /usr/sbin/nginx or /usr/sbin/nginx (deleted)", pm, exe)
+	}
+	exe, path := d.v(ep, "exe"), d.v(ep, "exec_path")
+	if !strings.HasPrefix(path, "/") || strings.TrimSuffix(exe, " (deleted)") == "/usr"+path {
+		v["A-7"] = spikeVerdict{status: "invalid", why: []string{fmt.Sprintf("%s exec_path=%s against exe=%s: exec_path is not canonical: use readlink -f (review F30)", ep, path, exe)}}
+	} else {
+		if exe != path && exe != path+" (deleted)" {
+			c.failf("%s exe=%s, want its exec_path %s or %s (deleted)", ep, exe, path, path)
+		}
+		v["A-7"] = c.verdict()
+	}
+
+	// A-9 (TC-S3).
+	c = check()
+	c.is(ep, "running", "true")
+	if n, err := strconv.Atoi(d.v(ep, "exec_pid")); err != nil || n <= 0 || d.v(ep, "exec_pid") == d.v(pm, "pid") {
+		c.failf("%s exec_pid=%s, want a positive PID other than the master's %s", ep, d.v(ep, "exec_pid"), d.v(pm, "pid"))
+	}
+	c.same(ep, "ns_pid", pm, "ns_pid")
+	if d.v(ep, "ns_pid") == d.v(pm, "host_ns_pid") {
+		c.failf("%s ns_pid=%s is the host's PID namespace (%s host_ns_pid)", ep, d.v(ep, "ns_pid"), pm)
+	}
+	c.is(ep, "cmdline", "sleep 30")
+	c.is(ep, "kill", "ok")
+	c.is(ep, "after_running", "false")
+	c.is(ep, "after_exit_code", "137")
+	v["A-9"] = c.verdict()
+
+	// A-1 (TC-S4).
+	c = check()
+	for _, k := range []string{"joins", "ok", "hostname_ok", "osrelease_ok", "http_ok"} {
+		c.is(jn, k, "100")
+	}
+	switch h := d.v(jn, "host_http"); h {
+	case "refused":
+	case "answered":
+		c.failf("%s host_http=answered: the network check is vacuous: the host answers on the marker port", jn)
+	default:
+		c.failf("%s host_http=%s, want refused", jn, h)
+	}
+	if p, err := strconv.Atoi(d.v(jn, "join_port")); err != nil || p < 20000 || p > 29999 {
+		c.failf("%s join_port=%s, want 20000 to 29999", jn, d.v(jn, "join_port"))
+	}
+	if f := d.files[jn]; f != nil {
+		for _, e := range f.errors {
+			c.failf("%s error=%s", jn, e)
+		}
+	}
+	v["A-1"] = c.verdict()
+
+	// A-43 (TC-S4).
+	c = check()
+	c.is(jn, "ipcns_ok", "100")
+	c.is(jn, "pidns_ok", "100")
+	if f := d.files[jn]; f != nil {
+		for _, e := range f.errors {
+			if strings.HasPrefix(e, "setns-ipc") || strings.HasPrefix(e, "setns-pid") {
+				c.failf("%s error=%s", jn, e)
+			}
+		}
+	}
+	c.same(cf, "stand_ns_pid", pm, "ns_pid")
+	c.same(cf, "stand_ns_ipc", pm, "ns_ipc")
+	v["A-43"] = c.verdict()
+
+	// A-3 (TC-S5).
+	c = check()
+	c.is(cf, "pre_readlink_self", "ENOENT")
+	c.is(cf, "setup_readlink_self", "ok")
+	c.is(cf, "nginx_t_exit", "0")
+	v["A-3"] = c.verdict()
+
+	// A-4 (TC-S5).
+	c = check()
+	c.is(cf, "setup_proc", "ok")
+	c.is(cf, "setup_detach", "ok")
+	c.same(tf, "ctr_mountinfo_after", tf, "ctr_mountinfo_before")
+	c.same(tf, "host_mountinfo_after", tf, "host_mountinfo_before")
+	v["A-4"] = c.verdict()
+
+	// A-27 (TC-S6).
+	c = check()
+	c.same(dv, "ctr_dev", dv, "host_dev")
+	c.same(dv, "ctr_ino", dv, "host_ino")
+	v["A-27"] = c.verdict()
+
+	// A-28 (TC-S6).
+	c = check()
+	if m, err := strconv.ParseUint(strings.TrimPrefix(d.v(tf, "fstatfs_magic"), "0x"), 16, 64); err != nil || m != tmpfsMagic {
+		c.failf("%s fstatfs_magic=%s, want TMPFS_MAGIC 0x%x", tf, d.v(tf, "fstatfs_magic"), tmpfsMagic)
+	}
+	c.is(tf, "entries", "default.conf,extra,nexus-spike-marker.conf")
+	c.is(tf, "marker", "ok")
+	c.same(tf, "ctr_mountinfo_after", tf, "ctr_mountinfo_before")
+	c.same(tf, "tree_after", tf, "tree_before")
+	v["A-28"] = c.verdict()
+
+	// D-13 (TC-S13).
+	capBnd, bndOK := spikeHex(d.v(pm, "cap_bnd"))
+
+	c = check() // A-5
+	c.is(cf, "narrow", "ok")
+	for _, k := range []string{"stand_cap_bnd", "stand_cap_prm", "stand_cap_eff"} {
+		if got, ok := spikeHex(d.v(cf, k)); !ok || !bndOK || got != capBnd {
+			c.failf("%s %s=%s, want %s's cap_bnd %s", cf, k, d.v(cf, k), pm, d.v(pm, "cap_bnd"))
+		}
+	}
+	for _, k := range []string{"stand_cap_inh", "stand_cap_amb"} {
+		if got, ok := spikeHex(d.v(cf, k)); !ok || got != 0 {
+			c.failf("%s %s=%s, want 0", cf, k, d.v(cf, k))
+		}
+	}
+	c.is(cf, "stand_nnp", "1")
+	c.standLive()
+	v["A-5"] = c.verdict()
+
+	c = check() // A-40
+	standPIDs, ctrPIDs := spikeCSV(d.v(cf, "stand_proc_pids")), spikeCSV(d.v(cf, "ctr_pids"))
+	for _, p := range standPIDs {
+		if _, err := strconv.Atoi(p); err != nil {
+			c.failf("%s stand_proc_pids=%s is not a PID list", cf, d.v(cf, "stand_proc_pids"))
+			break
+		}
+		if !slices.Contains(ctrPIDs, p) {
+			c.failf("%s stand_proc_pids=%s holds %s, not in ctr_pids %s: the shadow's /proc lists a process outside the container", cf, d.v(cf, "stand_proc_pids"), p, d.v(cf, "ctr_pids"))
+			break
+		}
+	}
+	if !slices.Equal(standPIDs, ctrPIDs) {
+		c.failf("%s stand_proc_pids=%s, want ctr_pids %s", cf, d.v(cf, "stand_proc_pids"), d.v(cf, "ctr_pids"))
+	}
+	if !slices.Contains(standPIDs, d.v(cf, "stand_ctr_pid")) {
+		c.failf("%s stand_proc_pids=%s lacks stand_ctr_pid %s", cf, d.v(cf, "stand_proc_pids"), d.v(cf, "stand_ctr_pid"))
+	}
+	c.is(cf, "stand_core_pattern_wronly", "EROFS")
+	if m := d.v(cf, "stand_ns_mnt"); !strings.HasPrefix(m, "mnt:[") || m == d.v(pm, "ns_mnt") {
+		c.failf("%s stand_ns_mnt=%s, want a mount namespace other than %s's ns_mnt %s (the private copy)", cf, m, pm, d.v(pm, "ns_mnt"))
+	}
+	c.standLive()
+	v["A-40"] = c.verdict()
+
+	c = check() // A-45
+	c.is(cf, "cgroup_enter", "ok")
+	c.is(cf, "cgroup_match", "true")
+	c.same(cf, "stand_cgroup", pm, "cgroup")
+	if !regexp.MustCompile(`^\S+ \d+:\d+$`).MatchString(d.v(cf, "blk_dev")) {
+		c.failf("%s blk_dev=%s, want <name> <major>:<minor>", cf, d.v(cf, "blk_dev"))
+	}
+	if o := d.v(cf, "blk_open_outside"); o != "ok" {
+		c.failf("%s blk_open_outside=%s: the device check is vacuous: the node did not open outside the cgroup", cf, o)
+	}
+	c.is(cf, "blk_open_inside", "EPERM")
+	v["A-45"] = c.verdict()
+
+	c = check() // A-47
+	c.is(cf, "filter", "ok")
+	c.is(cf, "stand_seccomp", "2")
+	for _, k := range []string{"f_keyctl", "f_unshare_userns", "f_personality"} {
+		c.is(cf, k, "EPERM")
+	}
+	c.is(cf, "f_clone3", "ENOSYS")
+	c.is(cf, "nginx_t_exit", "0")
+	v["A-47"] = c.verdict()
+
+	c = check() // A-44
+	if n, err := strconv.Atoi(d.v(cf, "stand_pid")); err != nil || n <= 0 {
+		c.failf("%s stand_pid=%s, want a positive PID (the fork under the filter)", cf, d.v(cf, "stand_pid"))
+	}
+	c.is(cf, "go_version", toolchain)
+	c.standLive()
+	v["A-44"] = c.verdict()
+
+	if aaExercised(d) { // A-46
+		c = check()
+		c.same(cf, "stand_apparmor", pm, "apparmor")
+		c.standLive()
+		v["A-46"] = c.verdict()
+	} else {
+		v["A-46"] = spikeVerdict{status: "not-exercised", why: []string{fmt.Sprintf("%s apparmor=%s, %s apparmor_profile=%s", env, d.v(env, "apparmor"), pm, d.v(pm, "apparmor_profile"))}}
+	}
+
+	c = check() // A-41
+	c.is(cf, "nginx_t_exit", "0")
+	if tail := d.v(cf, "nginx_t_tail"); !strings.Contains(tail, "test is successful") {
+		c.failf("%s nginx_t_tail=%q, want it to contain \"test is successful\"", cf, tail)
+	}
+	v["A-41"] = c.verdict()
+	return v
+}
+
+// spikeInputProblems are the checks of the cases that are not a verdict:
+// the master's title and uid (TC-S2), the kernel (TC-S3), the vacuity of the
+// PID check and the scrubbed hostname (TC-S4), and D-13's inputs (TC-S13).
+// They are keyed by the subtest that reports them.
+func spikeInputProblems(d *spikeData) map[string][]string {
+	const pm = "proc-master.txt"
+	p := map[string][]string{}
+	add := func(group, format string, a ...any) { p[group] = append(p[group], fmt.Sprintf(format, a...)) }
+	if cl := d.v(pm, "cmdline"); !strings.HasPrefix(cl, "nginx: master process") {
+		add("A-7", "%s cmdline=%s, want it to start with \"nginx: master process\"", pm, cl)
+	}
+	if f := strings.Fields(d.v(pm, "uid")); len(f) == 0 || f[0] != "0" {
+		add("A-7", "%s uid=%s, want real uid 0 (ASM-1)", pm, d.v(pm, "uid"))
+	}
+	if maj, min, ok := spikeKernel(d.v("env.txt", "kernel")); !ok || maj < 5 || (maj == 5 && min < 3) {
+		add("A-9", "env.txt kernel=%s, want 5.3 or later (pidfd_open and pidfd_send_signal, A-31)", d.v("env.txt", "kernel"))
+	}
+	if d.v(pm, "ns_pid") == d.v(pm, "host_ns_pid") {
+		add("A-1 and A-43", "%s ns_pid=%s equals host_ns_pid: the PID check is vacuous: the container shares the host's PID namespace", pm, d.v(pm, "ns_pid"))
+	}
+	if h := d.v("join.txt", "container_hostname"); h != spikePlaceholderHost {
+		add("A-1 and A-43", "join.txt container_hostname=%s, want the scrubbed placeholder %s", h, spikePlaceholderHost)
+	}
+	if id := d.v("join.txt", "image_os_id"); id == "" || strings.HasPrefix(id, "<") {
+		add("A-1 and A-43", "join.txt image_os_id is empty")
+	}
+	bnd, ok := spikeHex(d.v(pm, "cap_bnd"))
+	switch {
+	case !ok:
+		add("D-13", "%s cap_bnd=%s is not hex", pm, d.v(pm, "cap_bnd"))
+	case bnd&(1<<21) != 0 || bnd&(1<<19) != 0:
+		add("D-13", "%s cap_bnd=%s has CAP_SYS_ADMIN or CAP_SYS_PTRACE: the spike container is not a default one: A-5's narrowing would be vacuous", pm, d.v(pm, "cap_bnd"))
+	}
+	for _, c := range []struct {
+		bit  uint
+		name string
+	}{{0, "CAP_CHOWN"}, {1, "CAP_DAC_OVERRIDE"}, {3, "CAP_FOWNER"}, {27, "CAP_MKNOD"}, {10, "CAP_NET_BIND_SERVICE"}} {
+		if ok && bnd&(1<<c.bit) == 0 {
+			add("D-13", "%s cap_bnd=%s lacks %s", pm, d.v(pm, "cap_bnd"), c.name)
+		}
+	}
+	if eff, eok := spikeHex(d.v(pm, "cap_eff")); !eok || eff != bnd {
+		add("D-13", "%s cap_eff=%s, want cap_bnd %s", pm, d.v(pm, "cap_eff"), d.v(pm, "cap_bnd"))
+	}
+	if cg := d.v(pm, "cgroup"); cg == "" || strings.HasPrefix(cg, "<") {
+		add("D-13", "%s cgroup is empty", pm)
+	}
+	if l := d.v(pm, "process_label"); l != "" {
+		add("D-13", "%s process_label=%s: the spike host labels containers: the docker shadow test refuses them (A-49)", pm, l)
+	}
+	return p
+}
+
+func spikeKernel(s string) (major, minor int, ok bool) {
+	m := regexp.MustCompile(`^(\d+)\.(\d+)`).FindStringSubmatch(s)
+	if m == nil {
+		return 0, 0, false
+	}
+	major, _ = strconv.Atoi(m[1])
+	minor, _ = strconv.Atoi(m[2])
+	return major, minor, true
+}
+
+// ---- TC-S7: the README's verdicts and the gates ----
+
+func spikeReadmeVerdictProblems(d *spikeData, v map[string]spikeVerdict) []string {
+	var p []string
+	rows := spikeTable(d.readme, "Assumption")
+	seen := map[string]int{}
+	for _, r := range rows {
+		line := strings.Join(r, " | ")
+		for _, d12 := range []string{"minimalProc", "procfs.txt", "shadowCapAllow"} {
+			if strings.Contains(line, d12) {
+				p = append(p, fmt.Sprintf("README.md: the verdict row %s names D-12's %s", r[0], d12))
+			}
+		}
+		seen[r[0]]++
+		if len(r) != 5 {
+			p = append(p, fmt.Sprintf("README.md: the verdict row %s has %d cells, want 5", r[0], len(r)))
+			continue
+		}
+		want, ok := v[r[0]]
+		if !ok {
+			p = append(p, fmt.Sprintf("README.md: verdict row %s is not a spike assumption", r[0]))
+			continue
+		}
+		if r[4] != want.status {
+			p = append(p, fmt.Sprintf("README.md: the %s verdict is %s, the readbacks give %s", r[0], r[4], want))
+		}
+	}
+	for _, a := range spikeAssumptions {
+		if seen[a] != 1 {
+			p = append(p, fmt.Sprintf("README.md: %d verdict rows for %s, want 1", seen[a], a))
+		}
+	}
+	return p
+}
+
+// spikeGateProblems reads each gate row's recomputed verdicts. It also
+// returns the log lines for an A-46 that is owed.
+func spikeGateProblems(d *spikeData, v map[string]spikeVerdict) (problems, logs []string) {
+	for _, g := range spikeGateTable {
+		for _, a := range g.assumptions {
+			s := v[a]
+			if s.status == "confirmed" {
+				continue
+			}
+			if a == "A-46" && s.status == "not-exercised" && !aaExercised(d) {
+				logs = append(logs, "A-46 is owed: WI 6.2 must exercise it on a host with AppArmor, or record it owed")
+				continue
+			}
+			problems = append(problems, fmt.Sprintf("WI %s may not start: %s is %s; the architect revises WI %s first", g.wi, a, s, g.wi))
+		}
+	}
+	return problems, slices.Compact(logs)
+}
+
+// spikeDiagProblems compares the README's diagnostic table with the
+// verdicts recomputed with the diagnostic run's body as confine.txt.
+func spikeDiagProblems(d *spikeData, toolchain string) []string {
+	if d.files[spikeDiagReadback] == nil {
+		return nil
+	}
+	v := spikeVerdicts(d.withConfine(spikeDiagReadback), toolchain)
+	var p []string
+	seen := map[string]bool{}
+	for _, r := range spikeTable(d.readme, "Diagnostic") {
+		seen[r[0]] = true
+		want, ok := v[r[0]]
+		if !ok || !slices.Contains(spikeDiagAssumptions, r[0]) {
+			p = append(p, fmt.Sprintf("README.md: diagnostic row %s is not a confine.txt assumption", r[0]))
+			continue
+		}
+		if r[len(r)-1] != want.status {
+			p = append(p, fmt.Sprintf("README.md: the diagnostic %s verdict is %s, %s gives %s", r[0], r[len(r)-1], spikeDiagReadback, want))
+		}
+	}
+	for _, a := range spikeDiagAssumptions {
+		if !seen[a] {
+			p = append(p, fmt.Sprintf("README.md: no diagnostic row for %s", a))
+		}
+	}
+	return p
+}
+
+// ---- TC-S9: the scrub ----
+
+var (
+	spikeIPv4Re   = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
+	spikeIPv6Re   = regexp.MustCompile(`[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:]*`)
+	spikeURLRe    = regexp.MustCompile(`https?://([^/\s:"'<>()\]\x60]+)`)
+	spikeDomainRe = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|net|org|io|dev|app|cloud|local|lan|home|internal|arpa|localdomain|corp)\b`)
+	spikeHomeRe   = regexp.MustCompile(`/(?:Users|home)/[A-Za-z0-9._-]+`)
+	spikeMktempRe = regexp.MustCompile(`/tmp/tmp\.[A-Za-z0-9]+`)
+	spikeHex64Re  = regexp.MustCompile(`\b[0-9a-f]{64}\b`)
+	// An address, not \w@\w: the image digest's nginx@sha256: is allowed.
+	spikeEmailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+`)
+	spikeDocV4   = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24")}
+	spikeDocV6   = netip.MustParsePrefix("2001:db8::/32")
+)
+
+func spikeIPAllowed(a netip.Addr) bool {
+	if a.Is4() {
+		if a == netip.IPv4Unspecified() {
+			return true
+		}
+		for _, p := range spikeDocV4 {
+			if p.Contains(a) {
+				return true
+			}
+		}
+		return false
+	}
+	return a.IsUnspecified() || a.IsLoopback() || spikeDocV6.Contains(a)
+}
+
+// spikeHostAllowed is TC-S9's list: example.com and its subdomains, the
+// image registry docker.io, and github.com in a source URL. golang.org is
+// the probe's import path of x/sys, not a host the spike talked to.
+func spikeHostAllowed(h string) bool {
+	h = strings.ToLower(h)
+	if a, err := netip.ParseAddr(h); err == nil {
+		return spikeIPAllowed(a)
+	}
+	return h == "example.com" || strings.HasSuffix(h, ".example.com") || h == "docker.io" || h == "github.com" || h == "golang.org"
+}
+
+// spikeScanText is what the hostname scan reads: for Go source, its string
+// literals and comments only (a selector such as ns.net is not a host).
+func spikeScanText(name string, b []byte) string {
+	if !strings.HasSuffix(name, ".go") {
+		return string(b)
+	}
+	var s scanner.Scanner
+	fset := token.NewFileSet()
+	s.Init(fset.AddFile(name, -1, len(b)), b, nil, scanner.ScanComments)
+	var out strings.Builder
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok == token.STRING || tok == token.COMMENT || tok == token.CHAR {
+			out.WriteString(lit)
+			out.WriteByte('\n')
+		}
+	}
+	return out.String()
+}
+
+// spikeScrubProblems scans every file under dir (CON-1).
+func spikeScrubProblems(dir string) []string {
+	var p []string
+	self, _ := os.Hostname()
+	self = strings.ToLower(strings.SplitN(self, ".", 2)[0])
+	// A host name worth looking for: not a short word, not a container's
+	// 12-hex default.
+	if len(self) < 6 || regexp.MustCompile(`^[0-9a-f]{12}$`).MatchString(self) || self == "localhost" {
+		self = ""
+	}
+	err := filepath.WalkDir(dir, func(path string, e os.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, path)
+		for i, line := range strings.Split(string(b), "\n") {
+			at := fmt.Sprintf("%s:%d", rel, i+1)
+			for _, m := range spikeIPv4Re.FindAllString(line, -1) {
+				if a, err := netip.ParseAddr(m); err == nil && !spikeIPAllowed(a) {
+					p = append(p, fmt.Sprintf("%s: IPv4 literal %s outside loopback and the documentation ranges", at, m))
+				}
+			}
+			for _, m := range spikeIPv6Re.FindAllString(line, -1) {
+				for _, c := range []string{m, strings.TrimRight(m, ":")} {
+					if a, err := netip.ParseAddr(c); err == nil && a.Is6() && !spikeIPAllowed(a) {
+						p = append(p, fmt.Sprintf("%s: IPv6 literal %s", at, c))
+						break
+					}
+				}
+			}
+			for _, m := range spikeHomeRe.FindAllString(line, -1) {
+				p = append(p, fmt.Sprintf("%s: home path %s", at, m))
+			}
+			for _, m := range spikeMktempRe.FindAllString(line, -1) {
+				p = append(p, fmt.Sprintf("%s: unscrubbed work directory %s (it must read /srv/nginx)", at, m))
+			}
+			for _, m := range spikeEmailRe.FindAllString(line, -1) {
+				p = append(p, fmt.Sprintf("%s: email address %s", at, m))
+			}
+			key, _, _ := strings.Cut(line, "=")
+			for _, loc := range spikeHex64Re.FindAllStringIndex(line, -1) {
+				m := line[loc[0]:loc[1]]
+				switch {
+				case m == spikePlaceholderID:
+				case strings.HasSuffix(line[:loc[0]], "sha256:"):
+				case strings.HasSuffix(rel, ".txt") && slices.Contains(spikeHashKeys, key):
+				default:
+					p = append(p, fmt.Sprintf("%s: 64-hex string %s… in %s is not the placeholder container ID", at, m[:12], key))
+				}
+			}
+			if strings.Contains(strings.ToLower(line), "localhost") {
+				p = append(p, fmt.Sprintf("%s: hostname localhost", at))
+			}
+			if self != "" && strings.Contains(strings.ToLower(line), self) {
+				p = append(p, fmt.Sprintf("%s: this machine's hostname %s", at, self))
+			}
+		}
+		text := spikeScanText(rel, b)
+		for _, m := range spikeURLRe.FindAllStringSubmatch(text, -1) {
+			if !spikeHostAllowed(m[1]) {
+				p = append(p, fmt.Sprintf("%s: URL host %s", rel, m[1]))
+			}
+		}
+		for _, m := range spikeDomainRe.FindAllString(text, -1) {
+			if !spikeHostAllowed(m) {
+				p = append(p, fmt.Sprintf("%s: hostname %s", rel, m))
+			}
+		}
+		if rel == "join.txt" {
+			if h := parseSpikeFile(b).kv["container_hostname"]; h != spikePlaceholderHost {
+				p = append(p, fmt.Sprintf("join.txt: container_hostname %s is not the placeholder %s", h, spikePlaceholderHost))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		p = append(p, err.Error())
+	}
+	return p
+}
+
+// spikeProblems is every check of TC-S1 to TC-S7, TC-S9 and TC-S13 on dir.
+// TestDockerSpikeGateRejectsDefects calls it on defective copies.
+func spikeProblems(dir, toolchain string) []string {
+	d := loadSpike(dir)
+	v := spikeVerdicts(d, toolchain)
+	p := spikeProvenanceProblems(d)
+	p = append(p, spikeExtraFileProblems(dir)...)
+	in := spikeInputProblems(d)
+	for _, g := range []string{"A-7", "A-9", "A-1 and A-43", "D-13"} {
+		p = append(p, in[g]...)
+	}
+	for _, a := range spikeAssumptions {
+		if s := v[a]; s.status == "invalid" {
+			p = append(p, s.why...)
+		}
+	}
+	p = append(p, spikeReadmeVerdictProblems(d, v)...)
+	gates, _ := spikeGateProblems(d, v)
+	p = append(p, gates...)
+	p = append(p, spikeDiagProblems(d, toolchain)...)
+	p = append(p, spikeScrubProblems(dir)...)
+	return p
+}
+
+// ---- TestDockerSpikeVerdicts (TC-S1 to TC-S7, TC-S13) ----
+
+// spikeAssumptionsHold reports, for each id, a README verdict that is not
+// the recomputed one and a recomputed verdict that is not confirmed (A-46
+// may be not-exercised).
+func spikeAssumptionsHold(t *testing.T, d *spikeData, v map[string]spikeVerdict, ids ...string) {
+	t.Helper()
+	readme := map[string]string{}
+	for _, r := range spikeTable(d.readme, "Assumption") {
+		readme[r[0]] = r[len(r)-1]
+	}
+	for _, id := range ids {
+		got := v[id]
+		if readme[id] != got.status {
+			t.Errorf("README.md: the %s verdict is %q, the readbacks give %s", id, readme[id], got)
+		}
+		ok := got.status == "confirmed" || (id == "A-46" && got.status == "not-exercised")
+		if !ok {
+			t.Errorf("%s is %s", id, got)
+		}
+	}
+}
 
 // TestDockerSpikeVerdicts is WI 1.4's evidence (architecture, WI 1.4): it
 // parses the committed readbacks under testdata/docker/spike/ and recomputes
-// each verdict. Each case is a subtest whose first statement is its t.Skip
-// (test-strategy.md, RED Stub Style).
+// each verdict, one subtest per case.
 func TestDockerSpikeVerdicts(t *testing.T) {
-	// nginx-docker-runtime TC-S1: Every spike readback exists, with a complete provenance header and
-	// README row
-	// Owner WI 1.4. Type: unit. Requirements: NFR-4, NFR-5 (supporting), CON-1.
+	dir := spikeDir(t)
+	toolchain := spikeToolchain(t)
+	d := loadSpike(dir)
+	v := spikeVerdicts(d, toolchain)
+	in := spikeInputProblems(d)
+
+	// nginx-docker-runtime TC-S1: every readback exists, with a complete
+	// provenance header and README row. Requirements: NFR-4, NFR-5, CON-1.
 	t.Run("provenance", func(t *testing.T) {
-		t.Skip("not implemented: nginx-docker-runtime TC-S1 (WI 1.4)")
-
-		// Setup: The committed spike directory.
-		// Steps:
-		//   1. Read the seven readbacks `env.txt`, `proc-master.txt`, `exec-pid.txt`, `join.txt`,
-		//     `confine.txt`, `devino.txt` and `tmpfs.txt`.
-		//   2. Read the README's provenance table.
-		// Expected:
-		//   - All seven files exist, and every one has all seven header keys with non-empty values.
-		//     `host-kind` is `harness-nested` or `real-host`.
-		//   - There is no `procfs.txt` (D-12's readback; D-13 replaced it with `confine.txt`).
-		//   - Each file has exactly one README row, and the row's values equal its header's.
-		//   - `env.txt`'s `security_options` contains neither `name=rootless` nor `name=userns`, and its
-		//     `runc` is non-empty (the spike ran on a rootful Engine with runc). Its `apparmor` is `Y`, `N`
-		//     or `absent`.
-		//   - Every file's `image-digest` is the same, and equals `env.txt`'s `image_digest`.
+		for _, p := range append(spikeProvenanceProblems(d), spikeExtraFileProblems(dir)...) {
+			t.Error(p)
+		}
 	})
 
-	// nginx-docker-runtime TC-S2: A-7 is recomputed: the host reads the in-container exe path, for the
-	// master and for an exec'd process
-	// Owner WI 1.4. Type: unit. Requirements: FR-9, ASM-3, NFR-4 (A-7, F13; review F30).
+	// nginx-docker-runtime TC-S2: A-7, the host reads the in-container exe
+	// path for the master and for an exec'd process. Requirements: FR-9,
+	// ASM-3, NFR-4.
 	t.Run("A-7", func(t *testing.T) {
-		t.Skip("not implemented: nginx-docker-runtime TC-S2 (WI 1.4)")
-
-		// Setup: The committed readbacks. `exec_path` is the canonical path from `readlink -f "$(command -v
-		// sleep)"` inside the container (WI 1.4 step 4; review F30).
-		// Steps:
-		//   1. Recompute the verdict from the two files.
-		// Expected:
-		//   - `confirmed` when `proc-master.txt`'s `exe` is `/usr/sbin/nginx` or `/usr/sbin/nginx
-		//     (deleted)`, and `exec-pid.txt`'s `exe` equals its `exec_path` (or that path with `
-		//     (deleted)`). Otherwise `falsified`.
-		//   - `exec_path` is absolute and holds no symlinked directory form that `readlink -f` would have
-		//     resolved: it is not `/bin/sleep` when `exe` is `/usr/bin/sleep`. On a usrmerged image an
-		//     `exec_path` from `command -v` alone (`/bin/sleep`) would falsify A-7 wrongly, so a
-		//     `/bin/sleep` against an `exe` of `/usr/bin/sleep` fails with "exec_path is not canonical: use
-		//     readlink -f (review F30)", not with a falsified A-7.
-		//   - The recomputed verdict equals the README's A-7 row, and it is `confirmed` (an entry gate of
-		//     WI 2.3 and Phase 4; TC-S7).
-		//   - `proc-master.txt`'s `cmdline` starts with `nginx: master process`, and its `uid` line's real
-		//     uid is 0 (ASM-1). This is the title the fake `ProcReader` uses (TC-65).
+		for _, p := range in["A-7"] {
+			t.Error(p)
+		}
+		spikeAssumptionsHold(t, d, v, "A-7")
 	})
 
-	// nginx-docker-runtime TC-S3: A-9 is recomputed: ExecInspect's Pid is the host PID, and the pidfd
-	// kill ends the exec
-	// Owner WI 1.4. Type: unit. Requirements: FR-6, ASM-6, NFR-4 (A-9, A-31).
+	// nginx-docker-runtime TC-S3: A-9, ExecInspect's Pid is the host PID and
+	// the pidfd kill ends the exec. Requirements: FR-6, ASM-6, NFR-4.
 	t.Run("A-9", func(t *testing.T) {
-		t.Skip("not implemented: nginx-docker-runtime TC-S3 (WI 1.4)")
-
-		// Setup: The committed readbacks.
-		// Steps:
-		//   1. Recompute the verdict.
-		// Expected:
-		//   - `confirmed` when all of these hold, otherwise `falsified`:
-		//     - `exec-pid.txt`'s `running` is `true` and `exec_pid` is a positive integer different from
-		//       `proc-master.txt`'s `pid`;
-		//     - its `ns_pid` equals `proc-master.txt`'s `ns_pid`, and differs from `host_ns_pid` (the exec
-		//       is in the container's PID namespace, seen at a host PID);
-		//     - its `cmdline` is `sleep 30`;
-		//     - `kill` is `ok`, `after_running` is `false` and `after_exit_code` is `137`.
-		//   - The recomputed verdict equals the README's A-9 row and is `confirmed`.
-		//   - A-31: `env.txt`'s `kernel` parses as at least 5.3. The test records whether it is at least
-		//     5.11 too (the `close_range` path of F12) in its log, without failing on it.
+		for _, p := range in["A-9"] {
+			t.Error(p)
+		}
+		if maj, min, ok := spikeKernel(d.v("env.txt", "kernel")); ok {
+			t.Logf("kernel %d.%d: close_range (5.11, F12) is %v", maj, min, maj > 5 || (maj == 5 && min >= 11))
+		}
+		spikeAssumptionsHold(t, d, v, "A-9")
 	})
 
-	// nginx-docker-runtime TC-S4: A-1 and A-43 are recomputed: 100 of 100 real-container joins
-	// succeeded with every check true, the IPC and PID joins included
-	// Owner WI 1.4. Type: unit. Requirements: CON-6, FR-11, OQ-3 (A-1, A-43; D-13).
+	// nginx-docker-runtime TC-S4: A-1 and A-43, 100 of 100 real-container
+	// joins with every check true, the IPC and PID joins included.
+	// Requirements: CON-6, FR-11, OQ-3.
 	t.Run("A-1 and A-43", func(t *testing.T) {
-		t.Skip("not implemented: nginx-docker-runtime TC-S4 (WI 1.4)")
-
-		// Setup: The committed readbacks.
-		// Steps:
-		//   1. Recompute both verdicts.
-		// Expected:
-		//   - A-1 is `confirmed` when `joins`, `ok`, `hostname_ok`, `osrelease_ok` and `http_ok` are all
-		//     `100`, `host_http` is `refused` (the negative control: the marker port is not reachable from
-		//     the host's network namespace, so a joined dial that returns the marker was made inside the
-		//     container's; review F17), `join_port` is an integer from 20000 to 29999 (WI 1.4 step 2), and
-		//     there is no `error=` line. Otherwise `falsified`, with the error lines in the failure
-		//     message. A `host_http` of `answered` is `falsified` with "the network check is vacuous: the
-		//     host answers on the marker port".
-		//   - A-43 is `confirmed` when `ipcns_ok` and `pidns_ok` are both `100`, no `error=` line names
-		//     `setns-ipc` or `setns-pid`, and `confine.txt`'s `stand_ns_pid` and `stand_ns_ipc` equal
-		//     `proc-master.txt`'s `ns_pid` and `ns_ipc`. Otherwise `falsified`, naming the key.
-		//   - `proc-master.txt`'s `ns_pid` differs from `host_ns_pid`, so the equality of `stand_ns_pid` is
-		//     not the host's namespace matching itself. An equal pair fails with "the PID check is vacuous:
-		//     the container shares the host's PID namespace".
-		//   - `container_hostname` is the 12-hex scrubbed placeholder (TC-S9), and `image_os_id` is
-		//     non-empty.
-		//   - Each recomputed verdict equals its README row and is `confirmed`.
+		for _, p := range in["A-1 and A-43"] {
+			t.Error(p)
+		}
+		spikeAssumptionsHold(t, d, v, "A-1", "A-43")
 	})
 
-	// nginx-docker-runtime TC-S5: A-3 and A-4 are recomputed: /proc/self is ENOENT after the join,
-	// resolves only under the setup procfs, and the setup procfs is
-	// detached unseen
-	// Owner WI 1.4. Type: unit. Requirements: FR-11 (D-7, D-13) (A-3, A-4).
+	// nginx-docker-runtime TC-S5: A-3 and A-4, /proc/self is ENOENT after the
+	// join, resolves only under the setup procfs, and the setup procfs is
+	// detached unseen. Requirements: FR-11 (D-7, D-13).
 	t.Run("A-3 and A-4", func(t *testing.T) {
-		t.Skip("not implemented: nginx-docker-runtime TC-S5 (WI 1.4)")
-
-		// Setup: The committed readbacks.
-		// Steps:
-		//   1. Recompute both verdicts.
-		// Expected:
-		//   - A-3 is `confirmed` when `pre_readlink_self` is `ENOENT` (the probe, a host-PID-namespace
-		//     process, has no `/proc/self` in the container's procfs), `setup_readlink_self` is `ok`, and
-		//     `nginx_t_exit` is `0` (the image's nginx, forked into the container's PID namespace, opened
-		//     its error log through `/proc/self/fd/2`). Otherwise `falsified`, naming the key.
-		//   - A-4 is `confirmed` when `setup_proc` and `setup_detach` are both `ok` (the setup procfs
-		//     mounted, then detached, and `/proc` is the container's procfs again by `st_dev`),
-		//     `ctr_mountinfo_before` equals `ctr_mountinfo_after`, and `host_mountinfo_before` equals
-		//     `host_mountinfo_after`. The two pairs span `confine.txt` (WI 1.4 step 8), so the container
-		//     never saw the setup procfs.
-		//   - Each recomputed verdict equals its README row and is `confirmed`.
+		spikeAssumptionsHold(t, d, v, "A-3", "A-4")
 	})
 
-	// nginx-docker-runtime TC-S6: A-27 and A-28 are recomputed: equal dev/ino, and the old fd still
-	// reads what the tmpfs covers
-	// Owner WI 1.4. Type: unit. Requirements: FR-11 (step 4), ASM-2 (A-27, A-28).
+	// nginx-docker-runtime TC-S6: A-27 and A-28, equal dev/ino, and the old
+	// fd still reads what the tmpfs covers. Requirements: FR-11, ASM-2.
 	t.Run("A-27 and A-28", func(t *testing.T) {
-		t.Skip("not implemented: nginx-docker-runtime TC-S6 (WI 1.4)")
-
-		// Setup: The committed readbacks.
-		// Steps:
-		//   1. Recompute both verdicts.
-		// Expected:
-		//   - A-27 is `confirmed` when `host_dev == ctr_dev` and `host_ino == ctr_ino`.
-		//   - A-28 is `confirmed` when `fstatfs_magic` equals `TMPFS_MAGIC` (`unix.TMPFS_MAGIC` where the
-		//     build has it, otherwise the constant `0x01021994` from `statfs(2)`, named in the test),
-		//     `entries` is `default.conf,extra,nexus-spike-marker.conf` (the image's default site, the
-		//     nested bind and the F17 marker site), `marker` is `ok`, the two container mountinfo hashes
-		//     are equal, and `tree_before == tree_after`.
-		//   - Each recomputed verdict equals its README row and is `confirmed`.
+		spikeAssumptionsHold(t, d, v, "A-27", "A-28")
 	})
 
-	// nginx-docker-runtime TC-S7: The entry gates hold: every gated assumption is confirmed, and the
-	// README verdict table is the recomputed one
-	// Owner WI 1.4. Type: unit. Requirements: NFR-4, NFR-5 (supporting) (F5, D-13).
+	// nginx-docker-runtime TC-S7: the entry gates hold, and the README verdict
+	// table is the recomputed one. Requirements: NFR-4, NFR-5 (F5, D-13).
 	t.Run("gates", func(t *testing.T) {
-		t.Skip("not implemented: nginx-docker-runtime TC-S7 (WI 1.4)")
-
-		// Setup: The test's gate table, transcribed from the architecture's "Entry gates from the contract
-		// spike":
-		//   - WI 2.3: A-7, A-9;
-		//   - WI 4.1 (Phase 4): A-7, A-9;
-		//   - WI 5.1: A-1, A-3, A-43;
-		//   - WI 5.2: A-1, A-3, A-4, A-5, A-27, A-28, A-40, A-41, A-43, A-44, A-45 and A-47 `confirmed`,
-		//     and A-46 `confirmed` or `not-exercised` (D-13; TC-S13).
-		// Steps:
-		//   1. Compare the README's verdict table with the verdicts of TC-S2 to TC-S6 and TC-S13.
-		//   2. For each gate row, read its assumptions' recomputed verdicts.
-		// Expected:
-		//   - The README lists exactly A-1, A-3, A-4, A-5, A-7, A-9, A-27, A-28, A-40, A-41, A-43, A-44,
-		//     A-45, A-46 and A-47, each once, and each README verdict equals the recomputed one. D-12's
-		//     rows are gone: no README row names `minimalProc`, `procfs.txt` or `shadowCapAllow`.
-		//   - Every gate row's assumptions are `confirmed`. A-46 alone may be `not-exercised`, and only
-		//     when `env.txt`'s `apparmor` is not `Y` or `apparmor_profile` is empty or `unconfined`. A
-		//     `not-exercised` A-46 is logged as "A-46 is owed: WI 6.2 must exercise it on a host with
-		//     AppArmor, or record it owed".
-		//   - A `falsified` one, or a `not-exercised` one other than A-46's, fails the test with "WI <n>
-		//     may not start: <A-x> is <verdict>; the architect revises WI <n> first". The test is the T0
-		//     recompute gate: `make check` fails while a readback is missing or a gated verdict is not
-		//     `confirmed`.
+		for _, p := range spikeReadmeVerdictProblems(d, v) {
+			t.Error(p)
+		}
+		gates, logs := spikeGateProblems(d, v)
+		for _, l := range logs {
+			t.Log(l)
+		}
+		for _, p := range gates {
+			t.Error(p)
+		}
+		for _, p := range spikeDiagProblems(d, toolchain) {
+			t.Error(p)
+		}
 	})
 
-	// nginx-docker-runtime TC-S13: D-13 is recomputed: a stand-in forked by the shipped sequence is in
-	// the container's PID and IPC namespaces and cgroup, holds the
-	// master's capability set under no_new_privs and the filter, sees the
-	// container's masked /proc, and cannot open a host block device; the
-	// image's nginx -t passes
-	// Owner WI 1.4. Type: unit. Requirements: FR-11, CON-6, OQ-3 (revised) (D-13; A-5, A-40, A-41, A-44, A-45, A-46, A-47, A-49).
+	// nginx-docker-runtime TC-S13: D-13, a stand-in forked by the shipped
+	// sequence is in the container's PID and IPC namespaces and cgroup, holds
+	// the master's capability set under no_new_privs and the filter, sees
+	// the container's masked /proc and cannot open a host block device; the
+	// image's nginx -t passes. Requirements: FR-11, CON-6, OQ-3 (revised).
 	t.Run("D-13", func(t *testing.T) {
-		t.Skip("not implemented: nginx-docker-runtime TC-S13 (WI 1.4)")
-
-		// Setup:
-		//   - The committed readbacks. The spike container is a default, unprivileged one. On one locked
-		//     thread the probe ran Data Flow 6 steps 4.2, 4.3, 4.5 and 4.7 to 4.11 with its copies of the
-		//     shipped functions (WI 1.4 step 6), and forked the image's own `sleep` as the stand-in and
-		//     then the image's own `/usr/sbin/nginx -t`.
-		//   - `cap_bnd`, `cap_eff` and `cap_last` are parsed from `proc-master.txt` (hex and decimal). They
-		//     are the real-shape source of the expected values: nothing is typed in.
-		//   - The module's toolchain is read from `go.mod` (`toolchain`, else `go`).
-		// Steps:
-		//   1. Recompute A-5, A-40, A-41, A-44, A-45, A-46 and A-47, each from its keys.
-		//   2. Check `proc-master.txt`'s D-13 inputs.
-		// Expected:
-		//   - **Inputs.** `cap_bnd` lacks bit 21 (`CAP_SYS_ADMIN`) and bit 19 (`CAP_SYS_PTRACE`), and has
-		//     `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_MKNOD` and `CAP_NET_BIND_SERVICE`. A
-		//     privileged spike container fails with "the spike container is not a default one: A-5's
-		//     narrowing would be vacuous". `cap_eff` equals `cap_bnd`. `cgroup` has at least one line.
-		//     `process_label` is empty; otherwise the test fails naming A-49 ("the spike host labels
-		//     containers: the docker shadow test refuses them").
-		//   - **A-5** is `confirmed` when `narrow` is `ok`, `stand_cap_bnd`, `stand_cap_prm` and
-		//     `stand_cap_eff` parsed as hex each equal `cap_bnd`, `stand_cap_inh` and `stand_cap_amb` are
-		//     0, and `stand_nnp` is `1`.
-		//   - **A-40** is `confirmed` when `stand_proc_pids` equals `ctr_pids` and contains
-		//     `stand_ctr_pid`, `stand_core_pattern_wronly` is `EROFS` (Docker's read-only mask on
-		//     `/proc/sys`), and `stand_ns_mnt` differs from `ns_mnt` (the private copy). A
-		//     `stand_proc_pids` holding a PID outside `ctr_pids` is `falsified` with "the shadow's /proc
-		//     lists a process outside the container".
-		//   - **A-45** is `confirmed` when `cgroup_enter` is `ok`, `cgroup_match` is `true`, `stand_cgroup`
-		//     equals `proc-master.txt`'s `cgroup`, `blk_dev` parses as `<name> <major>:<minor>`,
-		//     `blk_open_outside` is `ok` and `blk_open_inside` is `EPERM`. A `blk_open_outside` other than
-		//     `ok` is `falsified` with "the device check is vacuous: the node did not open outside the
-		//     cgroup".
-		//   - **A-47** is `confirmed` when `filter` is `ok`, `stand_seccomp` is `2`, `f_keyctl`,
-		//     `f_unshare_userns` and `f_personality` are `EPERM`, `f_clone3` is `ENOSYS`, and
-		//     `nginx_t_exit` is `0`.
-		//   - **A-44** is `confirmed` when `stand_pid` is a positive integer (the fork under the filter
-		//     succeeded) and `go_version` is the module's toolchain.
-		//   - **A-46** is `confirmed` when `env.txt`'s `apparmor` is `Y`, `apparmor_profile` is neither
-		//     empty nor `unconfined`, and `stand_apparmor` equals `proc-master.txt`'s `apparmor`. When
-		//     `apparmor` is not `Y`, or the profile is empty or `unconfined`, it is `not-exercised`. With
-		//     AppArmor on and a profile set, any other `stand_apparmor` is `falsified`.
-		//   - **A-41** is `confirmed` when `nginx_t_exit` is `0` and `nginx_t_tail` contains `test is
-		//     successful`. Otherwise `falsified`, with the tail in the message.
-		//   - Each recomputed verdict equals its README row and is `confirmed` (A-46: `confirmed` or
-		//     `not-exercised`). All of them are entry gates of WI 5.2 (TC-S7).
-		//   - No key of D-12's `procfs.txt` (`proc_entries`, `post_proc1_root`, `post_proc_create`,
-		//     `outside_proc_masks`, `shadow_cap_bnd`, `masked_paths`, `readonly_paths`) is read or expected
-		//     anywhere.
-		//   - **Negative control (through TC-S8's functions).** Each `confine.txt` defect of TC-S8 turns
-		//     its named assumption `falsified` (or the A-46 `not-exercised` row into a TC-S7 failure). In
-		//     particular the D-12-era posture (`stand_ns_pid` equal to `host_ns_pid`, with
-		//     `stand_proc_pids` listing host PIDs), a fork that skipped the cgroup (`blk_open_inside=ok`),
-		//     an unnarrowed thread (`stand_cap_bnd` with `CAP_SYS_ADMIN`) and an unfiltered thread
-		//     (`stand_seccomp=0`) are each reported.
+		for _, p := range in["D-13"] {
+			t.Error(p)
+		}
+		spikeAssumptionsHold(t, d, v, "A-5", "A-40", "A-41", "A-44", "A-45", "A-46", "A-47")
 	})
 }
 
-// nginx-docker-runtime TC-S8: The recompute gate rejects defective readbacks (negative control)
-// Owner WI 1.4. Type: unit. Requirements: NFR-4, CON-1 (F5, D-13).
+// ---- TC-S8: the gate rejects defects ----
+
+func spikeCopyDir(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(path string, e os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, path)
+		to := filepath.Join(dst, rel)
+		if e.IsDir() {
+			return os.MkdirAll(to, 0o755)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(to, b, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// spikeEdit rewrites file in dir line by line; f returns the new line, or
+// false to drop it.
+func spikeEdit(t *testing.T, dir, file string, f func(line string) (string, bool)) {
+	t.Helper()
+	path := filepath.Join(dir, file)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, line := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+		if l, ok := f(line); ok {
+			out = append(out, l)
+		}
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(out, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func spikeSet(t *testing.T, dir, file, key, value string) {
+	t.Helper()
+	found := false
+	spikeEdit(t, dir, file, func(line string) (string, bool) {
+		if strings.HasPrefix(line, key+"=") {
+			found = true
+			return key + "=" + value, true
+		}
+		return line, true
+	})
+	if !found {
+		t.Fatalf("%s has no %s line to set", file, key)
+	}
+}
+
+func spikeAppend(t *testing.T, dir, file, line string) {
+	t.Helper()
+	spikeEdit(t, dir, file, func(l string) (string, bool) { return l, true })
+	path := filepath.Join(dir, file)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(b, []byte(line+"\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// spikeSetReadmeVerdicts sets the verdict cell of the rows of the README
+// table headed first, for the assumptions in v.
+func spikeSetReadmeVerdicts(t *testing.T, dir, first string, v map[string]string) {
+	t.Helper()
+	in := false
+	spikeEdit(t, dir, "README.md", func(line string) (string, bool) {
+		tl := strings.TrimSpace(line)
+		if !strings.HasPrefix(tl, "|") {
+			in = false
+			return line, true
+		}
+		cells := strings.Split(strings.Trim(tl, "|"), "|")
+		c0 := strings.Trim(strings.TrimSpace(cells[0]), "`")
+		if !in {
+			in = c0 == first
+			return line, true
+		}
+		if s, ok := v[c0]; ok {
+			cells[len(cells)-1] = " " + s + " "
+			return "|" + strings.Join(cells, "|") + "|", true
+		}
+		return line, true
+	})
+}
+
+// spikeGreenBaseline copies the committed spike directory to a temp
+// directory that passes every check. When the committed verdicts do not,
+// confine.txt's body is replaced by the diagnostic run's (its header kept)
+// and the README's verdict column by the recomputed verdicts: the defects
+// below are each measured against a copy in which nothing else fails.
+func spikeGreenBaseline(t *testing.T, toolchain string) string {
+	t.Helper()
+	dst := t.TempDir()
+	spikeCopyDir(t, spikeDir(t), dst)
+	if len(spikeProblems(dst, toolchain)) == 0 {
+		return dst
+	}
+	diag, err := os.ReadFile(filepath.Join(dst, spikeDiagReadback))
+	if err != nil {
+		t.Fatalf("the committed spike directory fails its checks and has no %s to build a passing copy from", spikeDiagReadback)
+	}
+	var body []string
+	for _, l := range strings.Split(strings.TrimSuffix(string(diag), "\n"), "\n") {
+		if !strings.HasPrefix(l, "#") && !strings.HasPrefix(l, "diag=") {
+			body = append(body, l)
+		}
+	}
+	var header []string
+	spikeEdit(t, dst, "confine.txt", func(l string) (string, bool) {
+		if strings.HasPrefix(l, "#") {
+			header = append(header, l)
+		}
+		return l, strings.HasPrefix(l, "#")
+	})
+	if err := os.WriteFile(filepath.Join(dst, "confine.txt"), []byte(strings.Join(append(header, body...), "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v := spikeVerdicts(loadSpike(dst), toolchain)
+	cells := map[string]string{}
+	for a, s := range v {
+		cells[a] = s.status
+	}
+	spikeSetReadmeVerdicts(t, dst, "Assumption", cells)
+	if p := spikeProblems(dst, toolchain); len(p) != 0 {
+		t.Fatalf("the baseline copy does not pass:\n%s", strings.Join(p, "\n"))
+	}
+	return dst
+}
+
+// nginx-docker-runtime TC-S8: the recompute gate rejects defective
+// readbacks (negative control). Owner WI 1.4. Requirements: NFR-4, CON-1.
 func TestDockerSpikeGateRejectsDefects(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-S8 (WI 1.4)")
-
-	// Setup: A copy of the committed spike directory in `t.TempDir()`. One subtest per defect, each
-	// applied to a fresh copy:
-	//   - a readback removed;
-	//   - a blank `kernel` header in one file;
-	//   - a README verdict changed from `confirmed` to `falsified`;
-	//   - `proc-master.txt` `exe=/var/lib/docker/overlay2/x/merged/usr/sbin/nginx`;
-	//   - `exec-pid.txt` `ns_pid` changed to `host_ns_pid`'s value, and separately `after_exit_code=0`,
-	//     and separately `exec_path=/bin/sleep` with `exe=/usr/bin/sleep` (F30);
-	//   - `join.txt` `ok=99` with one `error=setns-mnt EINVAL` line; separately `host_http=answered`;
-	//     separately `ipcns_ok=99`; separately `pidns_ok=0` (A-43);
-	//   - `confine.txt`, D-13, one subtest each, with the assumption the defect must falsify:
-	//     - `pre_readlink_self=ok` (A-3);
-	//     - `setup_detach=EBUSY` (A-4);
-	//     - `stand_ns_pid` set to `proc-master.txt`'s `host_ns_pid` (A-43: the D-12-era posture, nginx
-	//       exec'd on the joined thread instead of forked);
-	//     - `stand_ns_ipc` set to a different inode (A-43);
-	//     - `stand_proc_pids` with `1` and a PID absent from `ctr_pids` added (A-40: a `/proc` that
-	//       lists host processes);
-	//     - `stand_core_pattern_wronly=ok` (A-40: Docker's read-only mask lost);
-	//     - `stand_ns_mnt` set to `ns_mnt` (A-40: no private copy);
-	//     - `stand_cgroup` set to a host cgroup line (A-45);
-	//     - `cgroup_match=false` (A-45);
-	//     - `blk_open_inside=ok` (A-45: the device rules do not apply);
-	//     - `blk_open_outside=EPERM` (A-45: "the device check is vacuous");
-	//     - `stand_cap_bnd` with bit 21 (`CAP_SYS_ADMIN`) added (A-5);
-	//     - `stand_cap_amb=0000000000000001` (A-5);
-	//     - `stand_nnp=0` (A-5);
-	//     - `stand_seccomp=0` (A-47);
-	//     - `f_keyctl=ok`, and separately `f_clone3=EPERM` (A-47: glibc's `clone3` fallback needs
-	//       `ENOSYS`), and separately `f_personality=ok` (A-47);
-	//     - `stand_pid` removed (A-44);
-	//     - `go_version` set to a toolchain other than the module's (A-44);
-	//     - `stand_apparmor=unconfined` with `env.txt` `apparmor=Y` and
-	//       `apparmor_profile=docker-default` (A-46);
-	//     - `apparmor_profile=docker-default` with `env.txt` `apparmor=Y`, and the README's A-46 row
-	//       `not-exercised` (TC-S7: `not-exercised` is allowed only without AppArmor);
-	//     - `nginx_t_exit=1` (A-3, A-41 and A-47);
-	//     - `process_label=system_u:system_r:svirt_lxc_net_t:s0:c1,c2` (A-49; TC-S13);
-	//   - `devino.txt` `ctr_ino` incremented;
-	//   - `tmpfs.txt` `entries=` (empty) and separately `ctr_mountinfo_after` changed;
-	//   - a `procfs.txt` added beside the seven (TC-S1);
-	//   - a non-placeholder 64-hex container ID added to `env.txt`, and separately to `confine.txt`'s
-	//     `stand_cgroup` (the scrub of WI 1.4 covers the D-13 keys).
-	// Steps:
-	//   1. Run the same checks as TC-S1 to TC-S7, TC-S9 and TC-S13 on each copy, through the functions
-	//     `TestDockerSpikeVerdicts` uses (called directly, not through `go test`).
-	// Expected:
-	//   - Every defect is reported, naming the file and the key, and, where a verdict changes, the
-	//     assumption and the gated WI.
-	//   - The unmodified copy passes. So a green `TestDockerSpikeVerdicts` is not vacuous.
+	toolchain := spikeToolchain(t)
+	base := spikeGreenBaseline(t, toolchain)
+	bd := loadSpike(base)
+	val := func(file, key string) string { return bd.v(file, key) }
+	other64 := strings.Repeat("fedcba9876543210", 4)
+	bnd, _ := spikeHex(val("proc-master.txt", "cap_bnd"))
+	ino, _ := strconv.ParseUint(val("devino.txt", "ctr_ino"), 10, 64)
+	set := func(file, key, value string) func(*testing.T, string) {
+		return func(t *testing.T, dir string) { spikeSet(t, dir, file, key, value) }
+	}
+	cases := []struct {
+		name    string
+		mutate  func(*testing.T, string)
+		want    []string
+		without []string
+	}{
+		{"readback removed", func(t *testing.T, dir string) { must(t, os.Remove(filepath.Join(dir, "devino.txt"))) }, []string{"devino.txt: missing readback", "A-27"}, nil},
+		{"blank kernel header", func(t *testing.T, dir string) {
+			spikeEdit(t, dir, "join.txt", func(l string) (string, bool) {
+				if strings.HasPrefix(l, "# kernel:") {
+					return "# kernel: ", true
+				}
+				return l, true
+			})
+		}, []string{"join.txt: header kernel is missing or empty"}, nil},
+		{"README verdict changed", func(t *testing.T, dir string) {
+			spikeSetReadmeVerdicts(t, dir, "Assumption", map[string]string{"A-27": "falsified"})
+		}, []string{"README.md: the A-27 verdict is falsified, the readbacks give confirmed"}, nil},
+		{"master exe in the overlay", set("proc-master.txt", "exe", "/var/lib/docker/overlay2/x/merged/usr/sbin/nginx"), []string{"proc-master.txt exe=/var/lib/docker/overlay2/x/merged/usr/sbin/nginx", "WI 2.3 may not start: A-7 is falsified", "WI 4.1 may not start: A-7"}, nil},
+		{"exec ns_pid is the host's", set("exec-pid.txt", "ns_pid", val("proc-master.txt", "host_ns_pid")), []string{"exec-pid.txt ns_pid=" + val("proc-master.txt", "host_ns_pid"), "WI 2.3 may not start: A-9 is falsified"}, nil},
+		{"exec exit code 0", set("exec-pid.txt", "after_exit_code", "0"), []string{"exec-pid.txt after_exit_code=0", "WI 4.1 may not start: A-9 is falsified"}, nil},
+		{"exec_path not canonical", func(t *testing.T, dir string) {
+			spikeSet(t, dir, "exec-pid.txt", "exec_path", "/bin/sleep")
+			spikeSet(t, dir, "exec-pid.txt", "exe", "/usr/bin/sleep")
+		}, []string{"exec_path is not canonical: use readlink -f (review F30)"}, []string{"A-7 is falsified"}},
+		{"a join failed", func(t *testing.T, dir string) {
+			spikeSet(t, dir, "join.txt", "ok", "99")
+			spikeAppend(t, dir, "join.txt", "error=setns-mnt EINVAL")
+		}, []string{"join.txt ok=99", "join.txt error=setns-mnt EINVAL", "WI 5.1 may not start: A-1 is falsified"}, nil},
+		{"host answers on the marker port", set("join.txt", "host_http", "answered"), []string{"join.txt host_http=answered: the network check is vacuous", "WI 5.1 may not start: A-1"}, nil},
+		{"ipc join missed", set("join.txt", "ipcns_ok", "99"), []string{"join.txt ipcns_ok=99", "WI 5.1 may not start: A-43 is falsified"}, nil},
+		{"pid join missed", set("join.txt", "pidns_ok", "0"), []string{"join.txt pidns_ok=0", "WI 5.2 may not start: A-43"}, nil},
+		{"/proc/self resolves after the join", set("confine.txt", "pre_readlink_self", "ok"), []string{"confine.txt pre_readlink_self=ok", "WI 5.1 may not start: A-3 is falsified"}, nil},
+		{"setup procfs not detached", set("confine.txt", "setup_detach", "EBUSY"), []string{"confine.txt setup_detach=EBUSY", "WI 5.2 may not start: A-4 is falsified"}, nil},
+		{"D-12 posture: stand-in in the host PID namespace", set("confine.txt", "stand_ns_pid", val("proc-master.txt", "host_ns_pid")), []string{"confine.txt stand_ns_pid=" + val("proc-master.txt", "host_ns_pid"), "WI 5.2 may not start: A-43"}, nil},
+		{"stand-in in another IPC namespace", set("confine.txt", "stand_ns_ipc", "ipc:[1]"), []string{"confine.txt stand_ns_ipc=ipc:[1]", "WI 5.1 may not start: A-43"}, nil},
+		{"/proc lists a host process", set("confine.txt", "stand_proc_pids", val("confine.txt", "stand_proc_pids")+",99999"), []string{"the shadow's /proc lists a process outside the container", "WI 5.2 may not start: A-40 is falsified"}, nil},
+		{"read-only mask lost", set("confine.txt", "stand_core_pattern_wronly", "ok"), []string{"confine.txt stand_core_pattern_wronly=ok", "A-40 is falsified"}, nil},
+		{"no private mount copy", set("confine.txt", "stand_ns_mnt", val("proc-master.txt", "ns_mnt")), []string{"confine.txt stand_ns_mnt=" + val("proc-master.txt", "ns_mnt"), "A-40 is falsified"}, nil},
+		{"stand-in in a host cgroup", set("confine.txt", "stand_cgroup", "0::/init.scope"), []string{"confine.txt stand_cgroup=0::/init.scope", "WI 5.2 may not start: A-45 is falsified"}, nil},
+		{"cgroup lines not matched", set("confine.txt", "cgroup_match", "false"), []string{"confine.txt cgroup_match=false", "A-45 is falsified"}, nil},
+		{"device rules not applied", set("confine.txt", "blk_open_inside", "ok"), []string{"confine.txt blk_open_inside=ok", "A-45 is falsified"}, nil},
+		{"device check vacuous", set("confine.txt", "blk_open_outside", "EPERM"), []string{"the device check is vacuous", "A-45 is falsified"}, nil},
+		{"CAP_SYS_ADMIN in the bounding set", set("confine.txt", "stand_cap_bnd", fmt.Sprintf("%016x", bnd|1<<21)), []string{"confine.txt stand_cap_bnd=", "WI 5.2 may not start: A-5 is falsified"}, nil},
+		{"ambient capability", set("confine.txt", "stand_cap_amb", "0000000000000001"), []string{"confine.txt stand_cap_amb=0000000000000001", "A-5 is falsified"}, nil},
+		{"no no_new_privs", set("confine.txt", "stand_nnp", "0"), []string{"confine.txt stand_nnp=0", "A-5 is falsified"}, nil},
+		{"no filter", set("confine.txt", "stand_seccomp", "0"), []string{"confine.txt stand_seccomp=0", "WI 5.2 may not start: A-47 is falsified"}, nil},
+		{"keyctl allowed", set("confine.txt", "f_keyctl", "ok"), []string{"confine.txt f_keyctl=ok", "A-47 is falsified"}, nil},
+		{"clone3 EPERM", set("confine.txt", "f_clone3", "EPERM"), []string{"confine.txt f_clone3=EPERM", "A-47 is falsified"}, nil},
+		{"personality allowed", set("confine.txt", "f_personality", "ok"), []string{"confine.txt f_personality=ok", "A-47 is falsified"}, nil},
+		{"no stand_pid", func(t *testing.T, dir string) {
+			spikeEdit(t, dir, "confine.txt", func(l string) (string, bool) { return l, !strings.HasPrefix(l, "stand_pid=") })
+		}, []string{"confine.txt stand_pid=<missing>", "WI 5.2 may not start: A-44 is falsified"}, nil},
+		{"another toolchain", set("confine.txt", "go_version", "go1.21.0"), []string{"confine.txt go_version=go1.21.0", "A-44 is falsified"}, nil},
+		{"stand-in unconfined under AppArmor", func(t *testing.T, dir string) {
+			spikeSet(t, dir, "confine.txt", "stand_apparmor", "unconfined")
+			spikeSet(t, dir, "env.txt", "apparmor", "Y")
+			spikeSet(t, dir, "proc-master.txt", "apparmor_profile", "docker-default")
+		}, []string{"confine.txt stand_apparmor=unconfined", "WI 5.2 may not start: A-46 is falsified"}, nil},
+		{"A-46 not-exercised under AppArmor", func(t *testing.T, dir string) {
+			spikeSet(t, dir, "env.txt", "apparmor", "Y")
+			spikeSet(t, dir, "proc-master.txt", "apparmor_profile", "docker-default")
+			spikeSetReadmeVerdicts(t, dir, "Assumption", map[string]string{"A-46": "not-exercised"})
+		}, []string{"README.md: the A-46 verdict is not-exercised"}, nil},
+		{"nginx -t failed", set("confine.txt", "nginx_t_exit", "1"), []string{"confine.txt nginx_t_exit=1", "A-3 is falsified", "A-41 is falsified", "A-47 is falsified"}, nil},
+		{"SELinux label", set("proc-master.txt", "process_label", "system_u:system_r:svirt_lxc_net_t:s0:c1,c2"), []string{"the spike host labels containers: the docker shadow test refuses them (A-49)"}, nil},
+		{"dev/ino differ", set("devino.txt", "ctr_ino", strconv.FormatUint(ino+1, 10)), []string{"devino.txt ctr_ino=" + strconv.FormatUint(ino+1, 10), "WI 5.2 may not start: A-27 is falsified"}, nil},
+		{"no entries through the old fd", set("tmpfs.txt", "entries", ""), []string{"tmpfs.txt entries=,", "WI 5.2 may not start: A-28 is falsified"}, nil},
+		{"container mountinfo changed", set("tmpfs.txt", "ctr_mountinfo_after", strings.Repeat("ab", 32)), []string{"tmpfs.txt ctr_mountinfo_after=", "A-4 is falsified", "A-28 is falsified"}, nil},
+		{"D-12 procfs.txt present", func(t *testing.T, dir string) {
+			must(t, os.WriteFile(filepath.Join(dir, "procfs.txt"), []byte("proc=1\n"), 0o644))
+		}, []string{"procfs.txt: D-12's readback is present"}, nil},
+		{"container ID in env.txt", func(t *testing.T, dir string) { spikeAppend(t, dir, "env.txt", "container_id="+other64) }, []string{"env.txt:", "64-hex string fedcba987654… in container_id is not the placeholder"}, nil},
+		{"container ID in stand_cgroup", set("confine.txt", "stand_cgroup", "0::/docker/"+other64), []string{"confine.txt:", "in stand_cgroup is not the placeholder", "A-45 is falsified"}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			spikeCopyDir(t, base, dir)
+			tc.mutate(t, dir)
+			all := strings.Join(spikeProblems(dir, toolchain), "\n")
+			if all == "" {
+				t.Fatal("the defect is not reported")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(all, w) {
+					t.Errorf("no problem names %q; got:\n%s", w, all)
+				}
+			}
+			for _, w := range tc.without {
+				if strings.Contains(all, w) {
+					t.Errorf("a problem names %q; got:\n%s", w, all)
+				}
+			}
+		})
+	}
+	t.Run("unmodified copy passes", func(t *testing.T) {
+		if p := spikeProblems(base, toolchain); len(p) != 0 {
+			t.Errorf("the baseline reports:\n%s", strings.Join(p, "\n"))
+		}
+	})
 }
 
-// nginx-docker-runtime TC-S9: The spike directory is scrubbed (CON-1)
-// Owner WI 1.4. Type: unit. Requirements: CON-1.
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// nginx-docker-runtime TC-S9: the spike directory is scrubbed (CON-1).
+// Owner WI 1.4. Requirements: CON-1.
 func TestDockerSpikeScrub(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-S9 (WI 1.4)")
-
-	// Setup: The placeholder container ID is `strings.Repeat("0123456789abcdef", 4)` (64 hex, the same
-	// placeholder as the WI 2.1 fixtures), and the placeholder hostname is its first 12 hex digits.
-	// Steps:
-	//   1. Scan every file.
-	// Expected:
-	//   - No IPv4 literal outside `127.0.0.0/8`, `0.0.0.0`, `192.0.2.0/24`, `198.51.100.0/24` and
-	//     `203.0.113.0/24`, and no IPv6 literal other than `::`, `::1` and `2001:db8::/32`.
-	//   - No hostname other than `example.com` and its subdomains, the container name `nginx`, the
-	//     placeholder hostname, the image registry `docker.io` inside the image reference, and
-	//     `github.com` inside a source URL in the README.
-	//   - No `/Users/<name>` or `/home/<name>` path. The work directory appears only as `/srv/nginx`.
-	//   - Every 64-hex string is the placeholder ID, and every 12-hex `container_hostname` is its
-	//     prefix.
-	//   - No email address (`\w@\w`).
-	//   - The kernel, Engine and runc versions, the image digest, PIDs and namespace inode numbers are
-	//     allowed (WI 1.4 keeps them).
+	for _, p := range spikeScrubProblems(spikeDir(t)) {
+		t.Error(p)
+	}
+	// Negative control: each planted leak is reported.
+	for _, leak := range []string{
+		"ip=10.1.2.3", "ip6=fd00::1", "host=nas.lan", "url=https://files.internal/x", "path=/home/devuser/x",
+		"path=/Users/devuser/x", "id=" + strings.Repeat("fedcba9876543210", 4), "mail=user@example.com",
+		"work=/tmp/tmp.AbC123",
+	} {
+		dir := t.TempDir()
+		must(t, os.WriteFile(filepath.Join(dir, "env.txt"), []byte(leak+"\n"), 0o644))
+		if len(spikeScrubProblems(dir)) == 0 {
+			t.Errorf("the planted %q is not reported", leak)
+		}
+	}
+	dir := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(dir, "env.txt"), []byte("image_digest=nginx@sha256:"+strings.Repeat("ab", 32)+"\nhost=127.0.0.1 ::1 0.0.0.0 192.0.2.7 2001:db8::5\nid="+spikePlaceholderID+"\n"), 0o644))
+	if p := spikeScrubProblems(dir); len(p) != 0 {
+		t.Errorf("allowed values are reported: %v", p)
+	}
 }
 
-// nginx-docker-runtime TC-S10: spike.sh is POSIX sh, plans by default, and refuses a rootless or
-// remapped Engine with nothing started
-// Owner WI 1.4. Type: integration. Requirements: CON-7, CON-1, NFR-4.
+// spikeForbidden is test/buildsys/posix_sh_test.go's forbidden-construct
+// scan (TC-32).
+var spikeForbidden = map[string]*regexp.Regexp{
+	"[[ ]]":            regexp.MustCompile(`\[\[`),
+	"pipefail":         regexp.MustCompile(`pipefail`),
+	"local":            regexp.MustCompile(`(^|[;&|\s])local\s`),
+	"$'...'":           regexp.MustCompile(`\$'`),
+	"array assignment": regexp.MustCompile(`^\s*\w+=\(`),
+	"function keyword": regexp.MustCompile(`(^|\s)function\s+\w+`),
+	"here-string":      regexp.MustCompile(`<<<`),
+	"source":           regexp.MustCompile(`(^|[;&|\s])source\s`),
+	"&>":               regexp.MustCompile(`&>`),
+	"${v:off}":         regexp.MustCompile(`\$\{\w+:[0-9]`),
+}
+
+// nginx-docker-runtime TC-S10: spike.sh is POSIX sh, plans by default, and
+// refuses a rootless or remapped Engine with nothing started. Owner WI 1.4.
+// Requirements: CON-7, CON-1, NFR-4.
 func TestDockerSpikeScript(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-S10 (WI 1.4)")
+	if runtime.GOOS == "windows" {
+		t.Skip("spike.sh needs a POSIX sh")
+	}
+	script := filepath.Join(spikeDir(t), "spike.sh")
+	b, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(b), "#!/bin/sh\n") {
+		t.Error("spike.sh: first line is not #!/bin/sh")
+	}
+	if !strings.Contains(string(b), "SPDX-License-Identifier: Apache-2.0") {
+		t.Error("spike.sh: no SPDX header")
+	}
+	for _, parser := range [][]string{{"sh", "-n"}, {"dash", "-n"}, {"busybox", "sh", "-n"}} {
+		if _, err := exec.LookPath(parser[0]); err != nil {
+			t.Logf("%s not on PATH: its parse is skipped", parser[0])
+			continue
+		}
+		if out, err := exec.Command(parser[0], append(parser[1:], script)...).CombinedOutput(); err != nil {
+			t.Errorf("%s rejects spike.sh: %v\n%s", strings.Join(parser, " "), err, out)
+		}
+	}
+	if _, err := exec.LookPath("shellcheck"); err == nil {
+		if out, err := exec.Command("shellcheck", "-s", "sh", script).CombinedOutput(); err != nil {
+			t.Errorf("shellcheck -s sh spike.sh: %v\n%s", err, out)
+		}
+	} else {
+		t.Log("shellcheck not on PATH: its lint is skipped")
+	}
+	for i, line := range strings.Split(string(b), "\n") {
+		code := line
+		if j := strings.Index(code, "#"); j >= 0 && (j == 0 || code[j-1] == ' ' || code[j-1] == '\t') {
+			code = code[:j]
+		}
+		for name, re := range spikeForbidden {
+			if re.MatchString(code) {
+				t.Errorf("spike.sh:%d uses %s (not POSIX sh): %s", i+1, name, line)
+			}
+		}
+	}
 
-	// Setup:
-	//   - A temp `PATH` directory with a stub `docker` script that appends its argv to a log and
-	//     answers `docker info` with a configurable `SecurityOptions` (`name=seccomp,profile=builtin`,
-	//     `name=rootless`, or `name=userns`).
-	//   - `sh`, plus `dash` and `busybox` when installed (skipped with a reason when not).
-	// Steps:
-	//   1. Run `sh -n`, `dash -n` and `busybox sh -n` on the script, and `shellcheck -s sh` when
-	//     installed.
-	//   2. Apply the `posix_sh_test.go` forbidden-construct scan.
-	//   3. Run `sh spike.sh --out <tmp>` (no `--yes`) with the rootful stub.
-	//   4. Run `sh spike.sh --yes --out <tmp>` with the rootless stub, then with the userns stub.
-	// Expected:
-	//   - Steps 1 and 2 are clean. The first line is `#!/bin/sh`, and the SPDX header is present.
-	//   - Step 3 prints the plan and exits 0. The stub's log has no `run`, `create`, `cp`, `exec` or
-	//     `rm` call, and `<tmp>` is empty.
-	//   - Step 4 exits 2 both times, with a message naming rootless or userns-remap. The stub's log has
-	//     no `run` or `create` call, and `<tmp>` holds no readback.
+	stub := t.TempDir()
+	log := filepath.Join(stub, "docker.log")
+	must(t, os.WriteFile(filepath.Join(stub, "docker"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$STUB_LOG\"\ncase $1 in\ninfo) printf '[%s]\\n' \"$STUB_SECOPTS\" ;;\nesac\n"), 0o755))
+	run := func(t *testing.T, secopts string, args ...string) (int, string, []string) {
+		t.Helper()
+		_ = os.Remove(log)
+		cmd := exec.Command("sh", append([]string{script}, args...)...)
+		cmd.Env = append(os.Environ(), "PATH="+stub+string(os.PathListSeparator)+os.Getenv("PATH"), "STUB_LOG="+log, "STUB_SECOPTS="+secopts)
+		out, err := cmd.CombinedOutput()
+		code := 0
+		if err != nil {
+			ee, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatal(err)
+			}
+			code = ee.ExitCode()
+		}
+		calls, _ := os.ReadFile(log)
+		return code, string(out), strings.Fields(strings.Join(spikeFirstWords(string(calls)), " "))
+	}
+	noReadback := func(t *testing.T, out string) {
+		t.Helper()
+		ents, err := os.ReadDir(out)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if len(ents) != 0 {
+			t.Errorf("--out holds %d entries, want none", len(ents))
+		}
+	}
+
+	t.Run("plan", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out")
+		code, text, calls := run(t, "name=seccomp,profile=builtin", "--out", out)
+		if code != 0 || !strings.Contains(text, "plan only") {
+			t.Errorf("exit %d, want 0 and the plan:\n%s", code, text)
+		}
+		for _, c := range calls {
+			if slices.Contains([]string{"run", "create", "cp", "exec", "rm"}, c) {
+				t.Errorf("the plan called docker %s", c)
+			}
+		}
+		noReadback(t, out)
+	})
+	for _, tc := range []struct{ opt, word string }{{"name=seccomp,profile=builtin name=rootless", "rootless"}, {"name=seccomp,profile=builtin name=userns", "userns-remap"}} {
+		t.Run(tc.word, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "out")
+			code, text, calls := run(t, tc.opt, "--yes", "--out", out)
+			if code != 2 || !strings.Contains(text, tc.word) {
+				t.Errorf("exit %d, want 2 and a message naming %s:\n%s", code, tc.word, text)
+			}
+			for _, c := range calls {
+				if c == "run" || c == "create" {
+					t.Errorf("docker %s was called", c)
+				}
+			}
+			noReadback(t, out)
+		})
+	}
 }
 
-// nginx-docker-runtime TC-S11: The probe builds as a static Linux binary, and go build and go vet
-// skip it
-// Owner WI 1.4. Type: integration. Requirements: CON-7, NFR-4.
-func TestDockerSpikeProbeBuilds(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-S11 (WI 1.4)")
+func spikeFirstWords(log string) []string {
+	var w []string
+	for _, l := range strings.Split(log, "\n") {
+		if f := strings.Fields(l); len(f) > 0 {
+			w = append(w, f[0])
+		}
+	}
+	return w
+}
 
-	// Setup: `go` on `PATH` (skipped with a reason under `-short`).
-	// Steps:
-	//   1. Build the probe with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o
-	//     <tmp>/probe ./internal/providers/nginx/testdata/docker/spike/probe`, and again with
-	//     `GOARCH=arm64` (`shadowFilter` has a program for both, A-47).
-	//   2. Read the binaries with `debug/elf`.
-	//   3. Run `go list ./...` from the module root.
-	// Expected:
-	//   - Step 1 succeeds for both architectures.
-	//   - Neither ELF has a `PT_INTERP` program header or a `DT_NEEDED` entry (the `STATICCHECK` rule).
-	//   - Step 3 lists no package under `testdata/`, so `go build ./...` and `go vet ./...` skip the
-	//     probe.
-	//   - `probe/main.go` has the SPDX header and exactly the subcommands `hostdial`, `join`,
-	//     `confine`, `devino`, `tmpfs` and `pidfd-kill` (a `switch` over `os.Args[1]`, read with
-	//     `go/parser`). There is no `procfs` subcommand (D-12's).
+// spikeProbeSubcommands reads the case strings of main's switch over
+// os.Args[1].
+func spikeProbeSubcommands(f *ast.File) []string {
+	var cmds []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		sw, ok := n.(*ast.SwitchStmt)
+		if !ok {
+			return true
+		}
+		ix, ok := sw.Tag.(*ast.IndexExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := ix.X.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Args" {
+			return true
+		}
+		for _, s := range sw.Body.List {
+			for _, e := range s.(*ast.CaseClause).List {
+				if lit, ok := e.(*ast.BasicLit); ok {
+					v, _ := strconv.Unquote(lit.Value)
+					cmds = append(cmds, v)
+				}
+			}
+		}
+		return false
+	})
+	slices.Sort(cmds)
+	return cmds
+}
+
+// nginx-docker-runtime TC-S11: the probe builds as a static Linux binary,
+// and go build and go vet skip it. Owner WI 1.4. Requirements: CON-7, NFR-4.
+func TestDockerSpikeProbeBuilds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: the probe's cross-builds are skipped")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+	root := spikeModuleRoot(t)
+	src := filepath.Join(spikeDir(t), "probe", "main.go")
+	for _, arch := range []string{"amd64", "arm64"} {
+		bin := filepath.Join(t.TempDir(), "probe-"+arch)
+		cmd := exec.Command("go", "build", "-trimpath", "-o", bin, "./internal/providers/nginx/testdata/docker/spike/probe")
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("GOARCH=%s go build: %v\n%s", arch, err, out)
+			continue
+		}
+		f, err := elf.Open(bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range f.Progs {
+			if p.Type == elf.PT_INTERP {
+				t.Errorf("GOARCH=%s: the probe has a PT_INTERP header", arch)
+			}
+		}
+		if libs, _ := f.DynString(elf.DT_NEEDED); len(libs) != 0 {
+			t.Errorf("GOARCH=%s: the probe needs %v", arch, libs)
+		}
+		must(t, f.Close())
+	}
+	cmd := exec.Command("go", "list", "./...")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list ./...: %v", err)
+	}
+	for _, pkg := range strings.Fields(string(out)) {
+		if strings.Contains(pkg, "/testdata/") || strings.HasSuffix(pkg, "/testdata") {
+			t.Errorf("go list ./... lists %s", pkg)
+		}
+	}
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte("SPDX-License-Identifier: Apache-2.0")) {
+		t.Error("probe/main.go has no SPDX header")
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), src, b, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"confine", "devino", "hostdial", "join", "pidfd-kill", "tmpfs"}
+	if got := spikeProbeSubcommands(f); !slices.Equal(got, want) {
+		t.Errorf("the probe's subcommands are %v, want exactly %v", got, want)
+	}
+}
+
+// ---- TC-124: the probe's dial and goroutine rules ----
+
+func spikeEnclosing(f *ast.File, pos token.Pos) ast.Node {
+	var inner ast.Node
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.FuncDecl, *ast.FuncLit:
+			if n.Pos() <= pos && pos < n.End() {
+				inner = n
+			}
+		}
+		return true
+	})
+	return inner
+}
+
+func spikeCalls(n ast.Node, name string) []*ast.CallExpr {
+	var calls []*ast.CallExpr
+	ast.Inspect(n, func(x ast.Node) bool {
+		c, ok := x.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fn := c.Fun.(type) {
+		case *ast.SelectorExpr:
+			if fn.Sel.Name == name {
+				calls = append(calls, c)
+			}
+		case *ast.Ident:
+			if fn.Name == name {
+				calls = append(calls, c)
+			}
+		}
+		return true
+	})
+	return calls
+}
+
+// spikeStopLoop reports whether every condition-less for loop directly in
+// body selects on a receive from stop.
+func spikeStopLoop(body *ast.BlockStmt) bool {
+	ok := true
+	ast.Inspect(body, func(n ast.Node) bool {
+		if _, lit := n.(*ast.FuncLit); lit && n != ast.Node(body) {
+			return false
+		}
+		fs, isFor := n.(*ast.ForStmt)
+		if !isFor || fs.Cond != nil {
+			return true
+		}
+		found := false
+		for _, s := range fs.Body.List {
+			sel, isSel := s.(*ast.SelectStmt)
+			if !isSel {
+				continue
+			}
+			for _, cc := range sel.Body.List {
+				comm := cc.(*ast.CommClause).Comm
+				var x ast.Expr
+				switch c := comm.(type) {
+				case *ast.ExprStmt:
+					x = c.X
+				case *ast.AssignStmt:
+					x = c.Rhs[0]
+				}
+				if u, isU := x.(*ast.UnaryExpr); isU && u.Op == token.ARROW {
+					if id, isID := u.X.(*ast.Ident); isID && id.Name == "stop" {
+						found = true
+					}
+				}
+			}
+		}
+		if !found {
+			ok = false
+		}
+		return true
+	})
+	return ok
+}
+
+// spikeProbeRuleProblems checks the probe source for TC-124's rules.
+func spikeProbeRuleProblems(src []byte) []string {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", src, 0)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	var p []string
+	for _, im := range f.Imports {
+		if im.Path.Value == `"net/http"` {
+			p = append(p, "main.go imports net/http: its Transport dials on a goroutine of its own, outside the joined thread's network namespace (review F17)")
+		}
+	}
+	funcs := map[string]*ast.FuncDecl{}
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			funcs[fd.Name.Name] = fd
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CompositeLit:
+			sel, ok := x.Type.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Dialer" {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); !ok || id.Name != "net" {
+				return true
+			}
+			timeout := false
+			for _, e := range x.Elts {
+				if kv, ok := e.(*ast.KeyValueExpr); ok {
+					if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Timeout" {
+						if lit, ok := kv.Value.(*ast.BasicLit); !ok || lit.Value != "0" {
+							timeout = true
+						}
+					}
+				}
+			}
+			if !timeout {
+				p = append(p, fmt.Sprintf("main.go:%d: a net.Dialer without a non-zero Timeout (rule custom-http-client-timeout)", fset.Position(x.Pos()).Line))
+			}
+		case *ast.CallExpr:
+			sel, ok := x.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "Dial" && sel.Sel.Name != "DialContext") {
+				return true
+			}
+			if fn := spikeEnclosing(f, x.Pos()); fn == nil || len(spikeCalls(fn, "SetDeadline")) == 0 {
+				p = append(p, fmt.Sprintf("main.go:%d: a Dial whose function sets no deadline on the connection", fset.Position(x.Pos()).Line))
+			}
+		case *ast.GoStmt:
+			var body *ast.BlockStmt
+			switch fn := x.Call.Fun.(type) {
+			case *ast.FuncLit:
+				body = fn.Body
+			case *ast.Ident:
+				if fd := funcs[fn.Name]; fd != nil {
+					body = fd.Body
+				}
+			}
+			if body != nil && !spikeStopLoop(body) {
+				p = append(p, fmt.Sprintf("main.go:%d: a go statement starts a loop with no receive from stop (rule goroutine-exit-paths)", fset.Position(x.Pos()).Line))
+			}
+		}
+		return true
+	})
+	if sl := funcs["startLoad"]; sl == nil {
+		p = append(p, "main.go has no startLoad, the load section")
+	} else {
+		gos := 0
+		ast.Inspect(sl, func(n ast.Node) bool {
+			if _, ok := n.(*ast.GoStmt); ok {
+				gos++
+			}
+			return true
+		})
+		if gos == 0 {
+			p = append(p, "startLoad starts no goroutine")
+		}
+	}
+	if cj := funcs["cmdJoin"]; cj == nil {
+		p = append(p, "main.go has no cmdJoin")
+	} else {
+		first := func(name string, arg string) token.Pos {
+			for _, c := range spikeCalls(cj, name) {
+				if arg == "" {
+					return c.Pos()
+				}
+				if len(c.Args) == 1 {
+					if id, ok := c.Args[0].(*ast.Ident); ok && id.Name == arg {
+						return c.Pos()
+					}
+				}
+			}
+			return token.NoPos
+		}
+		closeStop, wait, write := first("close", "stop"), first("Wait", ""), first("write", "")
+		if closeStop == token.NoPos || wait == token.NoPos || write == token.NoPos || closeStop > write || wait > write || closeStop > wait {
+			p = append(p, "cmdJoin does not close stop and wait for the load goroutines before it writes join.txt")
+		}
+	}
+	return p
+}
+
+// nginx-docker-runtime TC-124: the spike probe's checks use a bounded
+// on-thread dial and stoppable load goroutines. Owner WI 1.4.
+// Requirements: CON-6, NFR-4 (review F17).
+func TestSpikeProbeDialAndGoroutineRules(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(spikeDir(t), "probe", "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range spikeProbeRuleProblems(src) {
+		t.Error(p)
+	}
+	// Negative controls.
+	withHTTP := strings.Replace(string(src), "\t\"net\"\n", "\t\"net\"\n\t\"net/http\"\n", 1) + "\nfunc planted() { _, _ = http.Get(\"http://192.0.2.1/\") }\n"
+	if p := spikeProbeRuleProblems([]byte(withHTTP)); !strings.Contains(strings.Join(p, "\n"), "imports net/http") {
+		t.Errorf("a planted http.Get is not reported: %v", p)
+	}
+	withLoop := string(src) + "\nfunc plantedLoad() {\n\tgo func() {\n\t\tfor {\n\t\t\t_ = make([]byte, 1)\n\t\t}\n\t}()\n}\n"
+	if p := spikeProbeRuleProblems([]byte(withLoop)); !strings.Contains(strings.Join(p, "\n"), "no receive from stop") {
+		t.Errorf("a planted load loop without a stop receive is not reported: %v", p)
+	}
 }
 
 // nginx-docker-runtime TC-118: The spike probe's join sequence is the one nsjoin_linux.go ships
@@ -417,27 +1771,6 @@ func TestSpikeProbeKillMatchesShipped(t *testing.T) {
 	//   - The two ordered lists are equal: `PidfdOpen`, then the identity reads (`ns/pid`, `exe`,
 	//     `cmdline`), then `PidfdSendSignal(…, SIGKILL)`.
 	//   - The probe's doc comment says the sequence must stay identical to `dockerexec_linux.go`.
-}
-
-// nginx-docker-runtime TC-124: The spike probe's checks use a bounded on-thread dial and stoppable
-// load goroutines
-// Owner WI 1.4. Type: unit. Requirements: CON-6, NFR-4 (review F17; rules `custom-http-client-timeout`, `goroutine-exit-paths`).
-func TestSpikeProbeDialAndGoroutineRules(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-124 (WI 1.4)")
-
-	// Setup: The probe source, parsed with `go/parser` (portable).
-	// Steps:
-	//   1. List its imports, every `net.Dialer` composite literal, every `SetDeadline` call, and every
-	//     `go` statement with the body of the function it starts.
-	// Expected:
-	//   - `net/http` is not imported.
-	//   - Every `net.Dialer` literal sets a non-zero `Timeout`, and the function holding each `Dial`
-	//     call also calls `SetDeadline` on the returned connection.
-	//   - Every `go` statement in the load section starts a function whose loop has a `select` with a
-	//     receive from a `stop` channel. The probe closes that channel, and waits on a
-	//     `sync.WaitGroup`, before it writes `join.txt`.
-	//   - A planted copy of the probe with an `http.Get`, and another with a `for { … }` load loop with
-	//     no `stop` receive, are each reported (negative control).
 }
 
 // nginx-docker-runtime TC-125: The spike probe's D-13 sequences are the ones the shipped shadow

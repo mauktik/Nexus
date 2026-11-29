@@ -6,7 +6,13 @@
 # (make test-harness-alpine) is the same run on the Alpine/OpenRC harness:
 # Dockerfile.alpine, BusyBox init with OpenRC as PID 1, --cgroupns=private.
 # `run.sh emu` (make test-emu) is the T1-emu smoke of the release artifact
-# instead; see emu_smoke.
+# instead; see emu_smoke. `run.sh spike` is the nginx-docker-runtime
+# contract spike (WI 1.4) instead of a suite: it builds only the spike
+# probe, starts the systemd harness container exactly as a normal run does,
+# waits for its nested Engine, and runs
+# internal/providers/nginx/testdata/docker/spike/spike.sh as root there
+# (host kind harness-nested). The scrubbed readbacks are collected with the
+# other logs, in logs/<stamp>/spike; no test suite runs.
 #
 # Builds the image FROM $BASE, cross-compiles nexusd, opsd and the
 # integration test binary for the architecture `docker info` reports into
@@ -66,6 +72,10 @@ ROOT=$(pwd)
 MODE=systemd
 if [ "${1:-}" = alpine ]; then
 	MODE=openrc
+fi
+SPIKE=""
+if [ "${1:-}" = spike ]; then
+	SPIKE=1
 fi
 if [ $MODE = openrc ]; then
 	BASE=${BASE:-alpine:latest}
@@ -386,22 +396,28 @@ if [ -z "$PIHOLE" ]; then
 	say "building image $tag from $dockerfile"
 	docker build --quiet --build-arg "BASE=$BASE" -f "$dockerfile" -t "$tag" test/harness >/dev/null
 fi
-say "building linux/$goarch test-only binaries into build/harness/"
-export CGO_ENABLED=0 GOOS=linux GOARCH=$goarch
-go build -trimpath -o "$OUT/nexusd" ./cmd/nexusd
-go build -trimpath -o "$OUT/opsd" ./test/integration/cmd/opsd
-go test -c -trimpath -tags integration -o "$OUT/integration.test" ./test/integration
-if [ "$PARITY" = 1 ]; then
-	go test -c -trimpath -o "$OUT/detach.test" ./internal/detach
-	go test -c -trimpath -o "$OUT/ops.test" ./internal/ops
-	go test -c -trimpath -o "$OUT/svcctl.test" ./internal/svcctl
+if [ -n "$SPIKE" ]; then
+	say "building the linux/$goarch spike probe into build/harness/"
+	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -o "$OUT/spike-probe" \
+		./internal/providers/nginx/testdata/docker/spike/probe
+else
+	say "building linux/$goarch test-only binaries into build/harness/"
+	export CGO_ENABLED=0 GOOS=linux GOARCH=$goarch
+	go build -trimpath -o "$OUT/nexusd" ./cmd/nexusd
+	go build -trimpath -o "$OUT/opsd" ./test/integration/cmd/opsd
+	go test -c -trimpath -tags integration -o "$OUT/integration.test" ./test/integration
+	if [ "$PARITY" = 1 ]; then
+		go test -c -trimpath -o "$OUT/detach.test" ./internal/detach
+		go test -c -trimpath -o "$OUT/ops.test" ./internal/ops
+		go test -c -trimpath -o "$OUT/svcctl.test" ./internal/svcctl
+	fi
+	say "building the self-update fixtures ($FIXTURES) into ${FIX#"$ROOT"/}"
+	build_fixtures
+	unset CGO_ENABLED GOOS GOARCH
+	make --no-print-directory -s nexusd-tree TREE_BIN="$OUT/nexusd" TREE_DIR="$OUT/release/nexusd"
+	go build -o "$OUT/host/nexus-release" ./cmd/nexus-release
+	sign_fixtures "$OUT/host/nexus-release"
 fi
-say "building the self-update fixtures ($FIXTURES) into ${FIX#"$ROOT"/}"
-build_fixtures
-unset CGO_ENABLED GOOS GOARCH
-make --no-print-directory -s nexusd-tree TREE_BIN="$OUT/nexusd" TREE_DIR="$OUT/release/nexusd"
-go build -o "$OUT/host/nexus-release" ./cmd/nexus-release
-sign_fixtures "$OUT/host/nexus-release"
 
 container=""
 status=1
@@ -683,6 +699,30 @@ else
 	else
 		say "versions: $(docker exec "$container" sh -c 'systemctl --version | head -1; needrestart --version 2>&1 | head -1; dpkg-query -W -f="apt \${Version} " apt; dpkg-query -W -f="dpkg \${Version}" dpkg; echo; nginx -v 2>&1; curl --version | head -1; . /etc/os-release; echo "$PRETTY_NAME"' | xargs)"
 	fi
+fi
+
+# The contract spike (WI 1.4): spike.sh and the probe run as root in the
+# harness container against its nested Engine, whose host /proc is the
+# harness container's. The readbacks go to /harness/out/spike, which
+# collect_and_remove copies to logs/<stamp>/spike. No suite runs.
+if [ -n "$SPIKE" ]; then
+	say "waiting for the nested Engine"
+	until docker exec "$container" docker info >/dev/null 2>&1; do
+		[ $SECONDS -lt $deadline ] || die "the nested Engine does not answer"
+		sleep 1
+	done
+	docker exec "$container" mkdir -p /harness/spike /harness/out
+	docker cp internal/providers/nginx/testdata/docker/spike/spike.sh "$container:/harness/spike/spike.sh"
+	docker cp "$OUT/spike-probe" "$container:/harness/spike/probe"
+	docker exec "$container" sh -c 'chown root:root /harness/spike/spike.sh /harness/spike/probe && chmod 0755 /harness/spike/probe'
+	say "running spike.sh as root against the nested Engine -> logs/$STAMP/spike"
+	set +e
+	docker exec "$container" sh /harness/spike/spike.sh --yes --host-kind harness-nested --out /harness/out/spike 2>&1 |
+		tee "$LOGS/spike.log"
+	status=${PIPESTATUS[0]}
+	set -e
+	say "spike.sh exited $status; the readbacks are collected into ${LOGS#"$ROOT"/}/spike"
+	exit "$status"
 fi
 
 say "copying binaries, unit, lib.sh and fixtures in with docker cp"
