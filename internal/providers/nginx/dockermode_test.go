@@ -3,9 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-12, TC-13, TC-14,
-// TC-15, TC-16, TC-45, TC-58.
-// Owner work items: 1.3, 3.1, 3.2. Each test's body comment is the case's
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-45, TC-58.
+// Owner work items: 3.1, 3.2. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
 // line. An un-skipped passing test is the GREEN signal (test-strategy.md,
@@ -13,7 +12,10 @@
 //
 // nginx-docker-runtime TC-6 to TC-11 (WI 1.2) are implemented: the docker
 // runtime's settings, its input.json, the helper's docker prefix and the
-// phase 1 fail-closed nexusd side and helper env.
+// phase 1 fail-closed nexusd side and helper env. TC-12 to TC-16 (WI 1.3)
+// are implemented and stay in force in every later phase: host input.json
+// and shadow.json keep the base's members, and docker mode never reaches the
+// host's init system or nginx.
 
 package nginx
 
@@ -21,20 +23,31 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mauktik/nexus/internal/apitypes"
 	"github.com/mauktik/nexus/internal/config"
+	"github.com/mauktik/nexus/internal/platform"
 	"github.com/mauktik/nexus/internal/problem"
 	"github.com/mauktik/nexus/internal/provider"
 	"github.com/mauktik/nexus/internal/providers/nginx/spec"
 	"github.com/mauktik/nexus/internal/svcctl"
+	"github.com/mauktik/nexus/internal/svcctl/svcctltest"
 )
 
 // dockerReason is the phase 1 refusal of every docker-mode path (FR-12).
@@ -410,97 +423,494 @@ func TestPhase1DockerEnvFailsClosed(t *testing.T) {
 	}
 }
 
+// The pre-feature input.json members, typed from helperInput and
+// settingsSnapshot at the base, helperio.go@7484c04 (NFR-1). They are
+// literals, not read from today's structs, so a member added there fails
+// TC-12 instead of moving its expectation.
+var (
+	baseInputCore     = []string{"operationId", "action", "settings", "initSystem", "nginx"}
+	baseInputOptional = []string{"name", "create", "ifMatch", "enabled", "whatIf"} // All omitempty at the base
+	baseSettingsKeys  = []string{"includeDir", "includeSuffix", "disabledSuffix", "service", "testTimeout",
+		"stateTimeout", "reloadVerifyTimeout", "maxConfigBytes"}
+	// baseShadowTags is shadowInput at the base, shadow_linux.go@7484c04: each
+	// field with its whole json tag.
+	baseShadowTags = map[string]string{"IncludeDir": "includeDir", "Nginx": "nginx", "Name": "name",
+		"SizeBytes": "sizeBytes"}
+)
+
+// actionCase is one of the 9 actions, prepared with every optional
+// input.json member it takes.
+type actionCase struct {
+	action   string
+	optional []string // The optional members prepare writes for it
+	prepare  func(p *Provider, r *provider.Run) error
+}
+
+func everyAction() []actionCase {
+	enabled := true
+	bare := func(action string) actionCase {
+		return actionCase{action: action, prepare: func(p *Provider, r *provider.Run) error {
+			_, err := p.prepare(action, helperInput{}, r)
+			return err
+		}}
+	}
+	named := func(action string) actionCase {
+		return actionCase{action: action, optional: []string{"name"}, prepare: func(p *Provider, r *provider.Run) error {
+			_, err := p.prepare(action, helperInput{Name: "a"}, r)
+			return err
+		}}
+	}
+	return []actionCase{
+		bare(actionTest), bare(actionStart), bare(actionStop), bare(actionRestart), bare(actionReload),
+		named(actionEnable), named(actionDisable),
+		{action: actionAdd, optional: []string{"name", "create", "enabled", "whatIf"},
+			prepare: func(p *Provider, r *provider.Run) error {
+				_, err := p.prepareWrite(actionAdd, writeRequest{Name: "a", Content: validSite, Create: true,
+					Enabled: &enabled, WhatIf: true}, r)
+				return err
+			}},
+		{action: actionUpdate, optional: []string{"name", "ifMatch", "enabled", "whatIf"},
+			prepare: func(p *Provider, r *provider.Run) error {
+				_, err := p.prepareWrite(actionUpdate, writeRequest{Name: "a", Content: validSite,
+					IfMatch: strings.Repeat("0", 64), Enabled: &enabled, WhatIf: true}, r)
+				return err
+			}},
+	}
+}
+
+// sortedKeys is m's keys in order.
+func sortedKeys(m map[string]any) []string {
+	return slices.Sorted(maps.Keys(m))
+}
+
 // nginx-docker-runtime TC-12: Host-mode input.json and shadow.json keep exactly the pre-feature
 // key sets
 // Owner WI 1.3. Type: unit. Requirements: NFR-1, FR-14.
 func TestHostInputKeySetsUnchanged(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-12 (WI 1.3)")
+	for _, mode := range []struct {
+		name string
+		plat platform.Info
+		// configure is the host-mode section: a docker container section
+		// configured beside runtime host must not reach input.json.
+		configure func(c *config.NginxConfig)
+	}{
+		{"systemd-default", ubuntu, func(*config.NginxConfig) {}},
+		{"openrc-host-with-container", alpine, func(c *config.NginxConfig) {
+			c.Runtime = config.NginxRuntimeHost
+			c.Container = config.NginxContainerConfig{Name: "/nginx", IncludeDir: "/etc/nginx/conf.d",
+				Nginx: "/opt/nginx/sbin/nginx"}
+		}},
+		{"openrc-empty-runtime", alpine, func(c *config.NginxConfig) { c.Runtime = "" }},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			plat := mode.plat
+			inc := t.TempDir()
+			p := New(Options{Host: "h1", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), Platform: &plat,
+				Detach: detachAvailable, Nginx: "/usr/sbin/nginx", DockerSocket: func() string { return "/tmp/ng/d.sock" }})
+			if err := p.Configure(func(into any) error {
+				c := into.(*config.NginxConfig)
+				c.IncludeDir = inc
+				mode.configure(c)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			opsDir := t.TempDir()
+			p.UseOpsDir(opsDir)
+			p.executable = func() (string, error) { return "/usr/sbin/nexusd", nil }
 
-	// Setup: A host-mode provider. The expected key sets are typed from the base SHA's `helperInput`,
-	// and the test cites `helperio.go@7484c04`.
-	// Steps:
-	//   1. Run `prepare` for the 9 actions, with the optional fields each takes (`name`, `create`,
-	//     `ifMatch`, `enabled`, `whatIf`).
-	//   2. Decode each `input.json` into `map[string]any`.
-	//   3. Marshal a host `shadowInput`.
-	// Expected:
-	//   - The top-level keys are exactly `operationId`, `action`, `settings`, `initSystem`, `nginx`
-	//     plus that action's optional keys, and `settings` has its 8 keys.
-	//   - `runtime`, `container` and `dockerSocket` are absent, and `action` has no `docker:` prefix.
-	//   - `shadow.json` has exactly `includeDir`, `nginx`, `name` and `sizeBytes`.
+			for _, ac := range everyAction() {
+				t.Run(ac.action, func(t *testing.T) {
+					id := "op-" + ac.action
+					if err := ac.prepare(p, provider.NewRun(id, nil)); err != nil {
+						t.Fatalf("prepare %s: %v", ac.action, err)
+					}
+					m := readInputMap(t, filepath.Join(opsDir, id))
+					want := slices.Sorted(slices.Values(append(slices.Clone(baseInputCore), ac.optional...)))
+					if got := sortedKeys(m); !slices.Equal(got, want) {
+						t.Errorf("input.json members %v, want exactly the base's %v", got, want)
+					}
+					for _, k := range sortedKeys(m) {
+						if !slices.Contains(baseInputCore, k) && !slices.Contains(baseInputOptional, k) {
+							t.Errorf("input.json has %q, which the base's helperInput has not", k)
+						}
+					}
+					for _, k := range []string{"runtime", "container", "dockerSocket"} {
+						if _, ok := m[k]; ok {
+							t.Errorf("host input.json has %s = %#v", k, m[k])
+						}
+					}
+					if m["action"] != ac.action {
+						t.Errorf("action %#v, want the bare %q (no %q prefix)", m["action"], ac.action,
+							dockerActionPrefix)
+					}
+					if m["initSystem"] != string(plat.Init) || m["nginx"] != "/usr/sbin/nginx" {
+						t.Errorf("initSystem %#v, nginx %#v; want %q and the host /usr/sbin/nginx", m["initSystem"],
+							m["nginx"], plat.Init)
+					}
+					settings, ok := m["settings"].(map[string]any)
+					if !ok {
+						t.Fatalf("settings %#v is not an object", m["settings"])
+					}
+					if got, want := sortedKeys(settings), slices.Sorted(slices.Values(baseSettingsKeys)); !slices.Equal(
+						got, want) {
+						t.Errorf("settings members %v, want exactly the base's %v", got, want)
+					}
+				})
+			}
+		})
+	}
+
+	// shadow.json: shadowInput is Linux-only, so its fields and json tags are
+	// read from shadow_linux.go's source, which every platform can parse, and
+	// no file of the package may give it a JSON encoding of its own.
+	t.Run("shadow.json", func(t *testing.T) {
+		got := shadowInputTags(t)
+		if !maps.Equal(got, baseShadowTags) {
+			t.Errorf("shadowInput fields and json tags %v, want exactly the base's %v", got, baseShadowTags)
+		}
+		keys := slices.Sorted(maps.Values(got))
+		if want := []string{"includeDir", "name", "nginx", "sizeBytes"}; !slices.Equal(keys, want) {
+			t.Errorf("shadow.json members %v, want exactly %v", keys, want)
+		}
+	})
+}
+
+// shadowInputTags is the shadowInput struct of shadow_linux.go: each
+// field's name with its json tag. It fails the test on an embedded field or
+// on a MarshalJSON or MarshalText method of shadowInput in the package.
+func shadowInputTags(t *testing.T) map[string]string {
+	t.Helper()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	tags := map[string]string(nil)
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil || len(d.Recv.List) != 1 {
+					continue
+				}
+				recv := d.Recv.List[0].Type
+				if star, ok := recv.(*ast.StarExpr); ok {
+					recv = star.X
+				}
+				if id, ok := recv.(*ast.Ident); ok && id.Name == "shadowInput" &&
+					(d.Name.Name == "MarshalJSON" || d.Name.Name == "MarshalText") {
+					t.Errorf("%s: shadowInput has its own %s", name, d.Name.Name)
+				}
+			case *ast.GenDecl:
+				for _, s := range d.Specs {
+					ts, ok := s.(*ast.TypeSpec)
+					if !ok || ts.Name.Name != "shadowInput" {
+						continue
+					}
+					if name != "shadow_linux.go" {
+						t.Errorf("shadowInput is declared in %s, want shadow_linux.go", name)
+					}
+					st, ok := ts.Type.(*ast.StructType)
+					if !ok {
+						t.Fatalf("shadowInput is a %T, not a struct", ts.Type)
+					}
+					tags = map[string]string{}
+					for _, fld := range st.Fields.List {
+						if len(fld.Names) == 0 || fld.Tag == nil {
+							t.Errorf("shadowInput has an embedded or untagged field %v", fld.Type)
+							continue
+						}
+						tag, err := strconv.Unquote(fld.Tag.Value)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, n := range fld.Names {
+							tags[n.Name] = reflect.StructTag(tag).Get("json")
+						}
+					}
+				}
+			}
+		}
+	}
+	if tags == nil {
+		t.Fatal("no shadowInput struct in the package's sources")
+	}
+	return tags
+}
+
+// countingController is a svcctl.Controller that counts every call.
+type countingController struct{ n *atomic.Int64 }
+
+func (c countingController) Init() platform.InitSystem {
+	c.n.Add(1)
+	return platform.OpenRC
+}
+
+func (c countingController) Status(context.Context, string) (svcctl.Status, error) {
+	c.n.Add(1)
+	return svcctl.Status{State: svcctl.Running, Known: true}, nil
+}
+
+func (c countingController) Do(context.Context, svcctl.Action, string) (svcctl.Result, error) {
+	c.n.Add(1)
+	return svcctl.Result{}, nil
 }
 
 // nginx-docker-runtime TC-13: In docker mode the nexusd side never calls the init system or the
 // host nginx
 // Owner WI 1.3 (permanent; extended by TC-45). Type: integration. Requirements: FR-12, NFR-1.
 func TestDockerModeNeverCallsHostNexusd(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-13 (WI 1.3)")
+	root := t.TempDir()
+	inc := filepath.Join(root, "conf.d")
+	emptyDir(t, inc)
+	writeTree(t, inc, map[string]string{"a.conf": validSite})
+	hostNginx := filepath.Join(root, "nginx")
+	installFakeNginx(t, hostNginx, fakeDirs(t, root, inc))
 
-	// Setup: A docker-mode provider with `Options.Services` set to a counting `svcctl.Controller`
-	// (every method increments a counter), and `Options.Nginx` set to a recording fakenginx (calls
-	// read with `readFakeCalls`).
-	// Steps:
-	//   1. Call `status`, `Preflight`, `admitReload`, and `prepare` for each of the 9 actions.
-	// Expected:
-	//   - The counter is 0.
-	//   - `readFakeCalls` returns no entries.
-	//   - No file named `<fakenginx>.json.denied` exists.
+	var calls atomic.Int64
+	plat := alpine
+	p := New(Options{Host: "h1", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), Platform: &plat,
+		Services: countingController{&calls}, Detach: detachAvailable, Nginx: hostNginx,
+		DockerSocket: func() string { return "/tmp/ng/d.sock" }})
+	if err := p.Configure(dockerSection("nginx", "/usr/sbin/nginx", inc)); err != nil {
+		t.Fatal(err)
+	}
+	opsDir := t.TempDir()
+	p.UseOpsDir(opsDir)
+	p.executable = func() (string, error) { return "/usr/sbin/nexusd", nil }
+	ctx := context.Background()
+
+	// The outcome of each call is not asserted: phase 1 refuses, later
+	// phases answer from the Engine. Neither may reach the host.
+	if _, err := p.status(ctx, spec.StatusInput{}); err != nil {
+		t.Logf("status: %v", err)
+	}
+	t.Logf("Preflight: %+v", p.Preflight(ctx))
+	if err := p.admitReload(ctx, spec.ServiceActionInput{}); err != nil {
+		t.Logf("admitReload: %v", err)
+	}
+	for _, ac := range everyAction() {
+		if err := ac.prepare(p, provider.NewRun("op-"+ac.action, nil)); err != nil {
+			t.Errorf("prepare %s: %v", ac.action, err)
+		}
+	}
+
+	if n := calls.Load(); n != 0 {
+		t.Errorf("the init-system controller was called %d times in docker mode, want 0", n)
+	}
+	if c := readFakeCalls(t, hostNginx); len(c) != 0 {
+		t.Errorf("the host nginx was run in docker mode: %+v", c)
+	}
+	if _, err := os.Lstat(hostNginx + ".json.denied"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%s.json.denied: %v, want none: the host nginx was run", hostNginx, err)
+	}
+}
+
+// implPkg is the package of the type behind v, through pointers: "" for nil.
+func implPkg(v any) string {
+	t := reflect.TypeOf(v)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil {
+		return ""
+	}
+	return t.PkgPath()
+}
+
+// sameImpl reports whether a and b hold the same type, through pointers.
+func sameImpl(a, b any) bool {
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	for ta != nil && ta.Kind() == reflect.Pointer {
+		ta = ta.Elem()
+	}
+	for tb != nil && tb.Kind() == reflect.Pointer {
+		tb = tb.Elem()
+	}
+	return ta != nil && ta == tb
 }
 
 // nginx-docker-runtime TC-14: newEnv on docker input never builds a host controller, nginxBin or
 // shadowBin
 // Owner WI 1.3 (permanent). Type: unit. Requirements: FR-12, FR-14.
 func TestDockerEnvHasNoHostComponents(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-14 (WI 1.3)")
+	svcctlPkg := reflect.TypeOf(svcctl.Status{}).PkgPath()
+	for _, init := range []platform.InitSystem{platform.Systemd, platform.OpenRC} {
+		t.Run(string(init), func(t *testing.T) {
+			in := helperInput{OperationID: "op-1", Action: "docker:test", Runtime: RuntimeDocker,
+				InitSystem: string(init), Nginx: "/usr/sbin/nginx", DockerSocket: "/tmp/ng/d.sock",
+				Container: &containerInput{Name: "nginx", IncludeDir: "/etc/nginx/conf.d", Nginx: "/usr/sbin/nginx"},
+				Settings:  snapshot(effectiveSettings(config.Default().Providers.Nginx.Settings, alpine.OS))}
+			e, err := newEnv(in, io.Discard)
+			if err != nil {
+				t.Fatalf("newEnv: %v", err)
+			}
+			if e.docker == nil {
+				t.Fatal("newEnv on docker input built no docker env")
+			}
+			if e.docker.close != nil {
+				defer e.docker.close()
+			}
 
-	// Setup: A docker `helperInput` with `InitSystem` set to `systemd`, and a second one with
-	// `openrc`.
-	// Steps:
-	//   1. Call `newEnv` on each input.
-	// Expected:
-	//   - `e.svc` is not any type from `internal/svcctl` (checked with
-	//     `reflect.TypeOf(e.svc).PkgPath()`).
-	//   - `e.nginx` is not `nginxBin`, and `e.shadow` is not `shadowBin`.
-	//   - `e.docker != nil`.
-	//   - The assertions hold for every later phase's env types (the dockerController, execTester and
-	//     dockerShadow types).
+			// The same input as host is the control: its env is made of the
+			// host components the docker env must not hold.
+			hin := in
+			hin.Runtime, hin.Action, hin.Container, hin.DockerSocket = "", actionTest, nil, ""
+			h, err := newEnv(hin, io.Discard)
+			if err != nil {
+				t.Fatalf("newEnv (host control): %v", err)
+			}
+			if implPkg(h.svc) != svcctlPkg || h.docker != nil {
+				t.Fatalf("host control env svc %T (package %q), docker %v; want svcctl's and no docker env", h.svc,
+					implPkg(h.svc), h.docker)
+			}
+			hostShadow := newShadowTester(t.TempDir(), hin, io.Discard)
+
+			if pkg := implPkg(e.svc); pkg == svcctlPkg {
+				t.Errorf("docker env svc is %T, from %s", e.svc, svcctlPkg)
+			}
+			if sameImpl(e.svc, h.svc) {
+				t.Errorf("docker env svc is %T, the host's controller", e.svc)
+			}
+			if _, ok := e.nginx.(nginxBin); ok {
+				t.Errorf("docker env nginx is nginxBin")
+			}
+			if _, ok := e.nginx.(*nginxBin); ok {
+				t.Errorf("docker env nginx is *nginxBin")
+			}
+			if sameImpl(e.nginx, h.nginx) {
+				t.Errorf("docker env nginx is %T, the host's tester", e.nginx)
+			}
+			// runAction gives an env without a shadow tester the docker one, so
+			// both must be other than the host's (shadowBin on Linux).
+			for what, s := range map[string]ShadowTester{
+				"env shadow":                   e.shadow,
+				"newDockerShadowTester shadow": newDockerShadowTester(t.TempDir(), in, io.Discard, e.docker),
+			} {
+				if s != nil && sameImpl(s, hostShadow) {
+					t.Errorf("docker %s is %T, the host's shadow tester", what, s)
+				}
+			}
+		})
+	}
 }
 
 // nginx-docker-runtime TC-15: An input.json without runtime runs as host
 // Owner WI 1.3. Type: integration. Requirements: FR-14.
 func TestInputWithoutRuntimeIsHost(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-15 (WI 1.3)")
+	root := t.TempDir()
+	inc := filepath.Join(root, "conf.d")
+	emptyDir(t, inc)
+	writeTree(t, inc, map[string]string{"a.conf": validSite})
+	nginx := filepath.Join(root, "nginx")
+	installFakeNginx(t, nginx, fakeDirs(t, root, inc))
 
-	// Setup:
-	//   - A raw JSON literal in the base format (`operationId`, `action: "test"`, `settings{…8 keys}`,
-	//     `initSystem: "systemd"`, `nginx: <fakenginx>`), typed as text so the new marshaler cannot add
-	//     fields.
-	//   - The `svcctltest` fake runner.
-	//   - A temp `includeDir` with a valid site.
-	// Steps:
-	//   1. `runAction` with the real `newEnv`.
-	// Expected:
-	//   - The result is `valid: true`.
-	//   - fakenginx's call log shows one `-t`.
-	//   - `e.docker == nil` in the built env.
-	//   - No socket is dialled: the test sets `dockerSocket` nowhere, and an environment with no
-	//     listener at `/run/docker.sock` makes no difference.
+	// input.json as the base wrote it, as text: no marshaler can add a member.
+	dir := t.TempDir()
+	raw := fmt.Sprintf(`{"operationId":"op-1","action":"test","settings":{"includeDir":%q,"includeSuffix":".conf",`+
+		`"disabledSuffix":".disabled","service":"nginx","testTimeout":30000000000,"stateTimeout":30000000000,`+
+		`"reloadVerifyTimeout":15000000000,"maxConfigBytes":262144},"initSystem":"systemd","nginx":%q}`, inc, nginx)
+	if err := os.WriteFile(filepath.Join(dir, inputFile), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := svcctltest.New(t, platform.Systemd, svcctltest.Model{State: svcctl.Running})
+	ctl, err := svcctl.New(platform.Systemd, svcctl.Options{Run: fake.Run, RunRoot: filepath.Join(root, "run"),
+		ProcRoot: filepath.Join(root, "proc")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got helperInput
+	var built env
+	builds := 0
+	build := func(in helperInput, out io.Writer) (env, error) {
+		builds++
+		got = in
+		e, err := newEnv(in, out)
+		if err != nil {
+			return env{}, err
+		}
+		built = e
+		e.svc = ctl
+		return e, nil
+	}
+	out, herr := runAction(context.Background(), dir, io.Discard, build)
+	if herr != nil {
+		t.Fatalf("runAction = %s: %s, want success", herr.Slug, herr.Detail)
+	}
+	if r, ok := out.(spec.TestResult); !ok || !r.Valid {
+		t.Errorf("result %+v, want valid", out)
+	}
+	if builds != 1 || built.docker != nil {
+		t.Errorf("builds %d, docker env %v; want one host env", builds, built.docker)
+	}
+	if got.Runtime != "" || got.Container != nil || got.DockerSocket != "" {
+		t.Errorf("decoded runtime %q, container %v, dockerSocket %q; want none", got.Runtime, got.Container,
+			got.DockerSocket)
+	}
+	if _, ok := built.nginx.(nginxBin); !ok {
+		t.Errorf("env nginx is %T, want the host nginxBin", built.nginx)
+	}
+	calls := readFakeCalls(t, nginx)
+	if len(calls) != 1 || calls[0].Argv[0] != nginx || !slices.Equal(calls[0].Argv[1:], []string{"-t"}) {
+		t.Errorf("nginx calls %+v, want one -t by its absolute path", calls)
+	}
+	if d := readDenied(t, nginx); d != nil {
+		t.Errorf("denied nginx invocations %q", d)
+	}
+	if c := fake.Calls(); len(c) != 0 {
+		t.Errorf("the config test called the init system: %+v", c)
+	}
 }
 
 // nginx-docker-runtime TC-16: A pre-feature helper refuses a docker-mode operation
 // Owner WI 1.3. Type: unit. Requirements: FR-12, A-23 (D-10).
 func TestDowngradedHelperRefusesDockerAction(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-16 (WI 1.3)")
+	p, opsDir := dockerProvider(t, "/usr/sbin/nginx", func() string { return "/tmp/ng/d.sock" },
+		dockerSection("nginx", "/usr/sbin/nginx", t.TempDir()))
+	if _, err := p.prepare(actionTest, helperInput{}, provider.NewRun("op-1", nil)); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(opsDir, "op-1")
 
-	// Setup: A docker `input.json` from `prepare test`, rewritten with `runtime`, `container` and
-	// `dockerSocket` deleted. This is how the base helper's struct would see it, because its
-	// non-strict decode drops unknown keys. A `build` that fails the test if called.
-	// Steps:
-	//   1. Call `runAction`.
-	// Expected:
-	//   - The call fails `internal-error` with exactly "the helper has no action \"docker:test\";
-	//     nothing was changed".
-	//   - `build` is not called.
+	// The base helperInput has no runtime, container or dockerSocket, and its
+	// non-strict decode drops them: this is the input as it sees it.
+	m := readInputMap(t, dir)
+	for _, k := range []string{"runtime", "container", "dockerSocket"} {
+		if _, ok := m[k]; !ok {
+			t.Fatalf("docker input.json lacks %s: %v", k, m)
+		}
+		delete(m, k)
+	}
+	if m["action"] != "docker:test" {
+		t.Fatalf("docker input.json action %#v, want docker:test", m["action"])
+	}
+	if err := writeJSONAtomic(dir, inputFile, m); err != nil {
+		t.Fatal(err)
+	}
+
+	build := func(helperInput, io.Writer) (env, error) {
+		t.Error("build was called for a downgraded docker input")
+		return env{}, errors.New("build must not be called")
+	}
+	out, herr := runAction(context.Background(), dir, io.Discard, build)
+	if herr == nil {
+		t.Fatalf("runAction = %+v, want a refusal", out)
+	}
+	if herr.Slug != problem.InternalError {
+		t.Errorf("slug %s, want %s", herr.Slug, problem.InternalError)
+	}
+	if want := "the helper has no action \"docker:test\"; nothing was changed"; herr.Detail != want {
+		t.Errorf("detail %q, want %q", herr.Detail, want)
+	}
 }
 
 // nginx-docker-runtime TC-45: The real docker reads never touch the host init system or nginx
