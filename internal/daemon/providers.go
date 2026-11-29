@@ -22,13 +22,16 @@ import (
 
 // builtinProviders returns the providers compiled into nexusd, for host,
 // logging to log. This is a composition root: adding a provider adds one
-// line here (D-1).
+// line here (D-1). The docker provider is built first: nginx's docker
+// runtime reads the Docker socket in force from it, whether or not it is
+// enabled (OQ-2).
 func builtinProviders(host string, log *slog.Logger) []provider.Provider {
+	dk := docker.New(docker.Options{Host: host, Logger: log})
 	return []provider.Provider{
-		docker.New(docker.Options{Host: host, Logger: log}),
+		dk,
 		apt.New(apt.Options{Host: host, Logger: log}),
 		scripts.New(scripts.Options{Host: host}),
-		nginx.New(nginx.Options{Host: host, Logger: log}),
+		nginx.New(nginx.Options{Host: host, Logger: log, DockerSocket: func() string { return dk.Settings().Socket }}),
 		nexusd.New(nexusd.Options{Host: host}),
 		pihole.New(pihole.Options{Host: host, Logger: log}),
 		hostprov.New(hostprov.Options{Host: host, Logger: log}),

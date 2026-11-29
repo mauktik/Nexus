@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/mauktik/nexus/internal/platform"
@@ -47,14 +48,19 @@ type env struct {
 	proc   ProcReader        // The host's processes, for reload verification
 	out    io.Writer         // The operation log
 	dir    string            // The operation's directory; set by runAction
+	docker *dockerEnv        // Nil in host mode; every docker branch tests it
 }
 
 // newEnv builds the real dependencies of in: the nginx binary it names,
 // bounded by its testTimeout, writing to out; the service control of its
 // init system, each call bounded by its stateTimeout; and the host's /proc.
 // An init system svcctl does not support fails only the actions that use
-// it, so the config test still runs.
+// it, so the config test still runs. Docker input gets newDockerEnv's env,
+// which builds no host component.
 func newEnv(in helperInput, out io.Writer) (env, error) {
+	if in.Runtime == RuntimeDocker {
+		return newDockerEnv(in, out)
+	}
 	init := platform.InitSystem(in.InitSystem)
 	svc, err := svcctl.New(init, svcctl.Options{Timeout: in.Settings.StateTimeout})
 	if err != nil {
@@ -189,6 +195,7 @@ func runHelper(ctx context.Context, dir string, stdout, stderr io.Writer,
 
 // runAction reads input.json and runs its action. Input that cannot be read
 // or names no known action fails the operation: nothing has been done.
+// Both checks come before build, so a refused input builds nothing.
 func runAction(ctx context.Context, dir string, stdout io.Writer,
 	build func(helperInput, io.Writer) (env, error)) (any, *helperError) {
 	var in helperInput
@@ -199,7 +206,11 @@ func runAction(ctx context.Context, dir string, stdout io.Writer,
 	case !ok:
 		return nil, failure(problem.InternalError, "the helper has no %s; nothing was changed", inputFile)
 	}
-	act, ok := actions[in.Action]
+	name, herr := actionName(in)
+	if herr != nil {
+		return nil, herr
+	}
+	act, ok := actions[name]
 	if !ok {
 		return nil, failure(problem.InternalError, "the helper has no action %q; nothing was changed", in.Action)
 	}
@@ -208,11 +219,39 @@ func runAction(ctx context.Context, dir string, stdout io.Writer,
 		return nil, failure(problem.InternalError, "the helper cannot start action %s: %v; nothing was changed",
 			in.Action, err)
 	}
+	if e.docker != nil && e.docker.close != nil {
+		defer e.docker.close()
+	}
 	if e.shadow == nil {
-		e.shadow = newShadowTester(dir, in, stdout)
+		if e.docker != nil {
+			e.shadow = newDockerShadowTester(dir, in, stdout, e.docker)
+		} else {
+			e.shadow = newShadowTester(dir, in, stdout)
+		}
 	}
 	e.dir = dir
 	return act(ctx, e, in)
+}
+
+// actionName is the actions key of in's action. Host input, which has no
+// runtime, names it bare, so a "docker:" action there is unknown: that is
+// how a docker operation reaches a helper that dropped its docker members.
+// Docker input must carry the prefix (A-23); without it the input can only
+// be corrupt. Either refusal comes before anything is done.
+func actionName(in helperInput) (string, *helperError) {
+	switch in.Runtime {
+	case "", RuntimeHost:
+		return in.Action, nil
+	case RuntimeDocker:
+		name, ok := strings.CutPrefix(in.Action, dockerActionPrefix)
+		if !ok {
+			return "", failure(problem.InternalError, "the helper's input has runtime docker but action %q lacks the "+
+				"%q prefix, so it is corrupt; nothing was changed", in.Action, dockerActionPrefix)
+		}
+		return name, nil
+	}
+	return "", failure(problem.InternalError, "the helper's input has unknown runtime %q; nothing was changed",
+		in.Runtime)
 }
 
 // shadowTest runs e's shadow test of candidatePath presented as
