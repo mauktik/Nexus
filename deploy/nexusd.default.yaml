@@ -142,6 +142,11 @@ providers:
     stateTimeout: 30s          # How long start, stop or restart may take to reach the commanded state
     reloadVerifyTimeout: 15s   # How long nginx may take to show it loaded the new configuration after a reload
     maxConfigBytes: 262144     # Largest site file read or written (256 KiB); at most limits.maxBodyBytes
+    runtime: host              # host (the init-system service) or docker (one container, through providers.docker.socket)
+    container:                 # Read only with runtime: docker
+      name: ""                 # The nginx container's name or ID; required with runtime: docker
+      includeDir: ""           # Where includeDir is bind-mounted inside the container: absolute; required with runtime: docker
+      nginx: /usr/sbin/nginx   # The nginx binary inside the container: absolute
   # nexusd itself: get and validate-config read it (nexusd:read); reload,
   # restart, update and rollback change it and require nexusd:admin, which is
   # root-equivalent. With nexusd:admin a client can also add, list and remove

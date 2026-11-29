@@ -43,6 +43,12 @@ const (
 	TLSOff   = "off"
 )
 
+// nginx runtimes: providers.nginx.runtime.
+const (
+	NginxRuntimeHost   = "host"
+	NginxRuntimeDocker = "docker"
+)
+
 // Config is the whole configuration file.
 type Config struct {
 	Host      Host      `yaml:"host"`
@@ -150,6 +156,24 @@ type NginxConfig struct {
 	StateTimeout        time.Duration `yaml:"stateTimeout"`
 	ReloadVerifyTimeout time.Duration `yaml:"reloadVerifyTimeout"`
 	MaxConfigBytes      int64         `yaml:"maxConfigBytes"`
+	// Runtime is how nginx runs: "host", through the init system, or
+	// "docker", as one standalone container through the Docker Engine.
+	Runtime string `yaml:"runtime"`
+	// Container is the nginx container; it is read only when Runtime is
+	// "docker".
+	Container NginxContainerConfig `yaml:"container"`
+}
+
+// NginxContainerConfig names the nginx container of runtime docker and the
+// paths inside it.
+type NginxContainerConfig struct {
+	// Name is the container's name or ID.
+	Name string `yaml:"name"`
+	// IncludeDir is the container-side path of providers.nginx.includeDir,
+	// the directory nginx.conf includes.
+	IncludeDir string `yaml:"includeDir"`
+	// Nginx is the nginx binary inside the container.
+	Nginx string `yaml:"nginx"`
 }
 
 // Bounds of the nexusd provider section. The upload ceiling is
@@ -420,6 +444,8 @@ func Default() Config {
 				StateTimeout:        30 * time.Second,
 				ReloadVerifyTimeout: 15 * time.Second,
 				MaxConfigBytes:      256 << 10,
+				Runtime:             NginxRuntimeHost,
+				Container:           NginxContainerConfig{Nginx: "/usr/sbin/nginx"},
 			}},
 			Nexusd: Section[NexusdConfig]{Settings: NexusdConfig{
 				HealthTimeout: nexusdspec.DefaultHealthTimeout,

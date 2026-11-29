@@ -769,6 +769,7 @@ func TestTCRAERR27_AdmissionRefusesEachDenyListEntryWithItsReason(t *testing.T) 
 		{"audit.retentionDays=1"},
 		{"auth.failureLimitPerMinute=1000000"},
 		{"providers.services.reboot.enabled=true"},
+		{"providers.nginx.container.name=sshd"}, // nginx-docker-runtime FR-16
 	}
 	covered := map[string]bool{}
 	for _, st := range steps {

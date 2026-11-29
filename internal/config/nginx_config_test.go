@@ -33,6 +33,9 @@ func TestNginxSectionDefaults(t *testing.T) {
 		StateTimeout:        30 * time.Second,
 		ReloadVerifyTimeout: 15 * time.Second,
 		MaxConfigBytes:      262144,
+		// nginx-docker-runtime TC-1.
+		Runtime:   "host",
+		Container: NginxContainerConfig{Nginx: "/usr/sbin/nginx"},
 	}
 	if got != want {
 		t.Errorf("Default().Providers.Nginx.Settings = %+v, want %+v", got, want)

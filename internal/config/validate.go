@@ -191,16 +191,30 @@ var (
 	nginxSuffixRE = regexp.MustCompile(NginxSuffixPattern)
 	// The service controller refuses any other name, so validate-config
 	// applies its pattern rather than a copy that could drift.
-	nginxServiceRE = regexp.MustCompile(svcctl.ServiceNamePattern)
+	nginxServiceRE   = regexp.MustCompile(svcctl.ServiceNamePattern)
+	nginxContainerRE = regexp.MustCompile(NginxContainerNamePattern)
 )
+
+// NginxContainerNamePattern is what providers.nginx.container.name must
+// match: Docker's container name grammar, with the leading "/" the Engine
+// reports names with. A 12 to 64 character lowercase hex container ID also
+// matches.
+const NginxContainerNamePattern = `^/?[a-zA-Z0-9][a-zA-Z0-9_.-]+$`
 
 // nginx applies the FR-2 rules for the nginx section. A disabled site is
 // <name><includeSuffix><disabledSuffix>, so a disabledSuffix ending in
 // includeSuffix would leave the disabled file matched by the include glob.
 func (v validator) nginx(n NginxConfig, maxBodyBytes int64) {
 	const p = "providers.nginx."
+	docker := n.Runtime == NginxRuntimeDocker
+	if n.Runtime != NginxRuntimeHost && !docker {
+		v.failf(p+"runtime", "must be %s or %s, got %q", NginxRuntimeHost, NginxRuntimeDocker, n.Runtime)
+	}
 	if n.IncludeDir != "" {
 		v.absolute(p+"includeDir", n.IncludeDir)
+	} else if docker {
+		v.fail(p+"includeDir", "required with runtime: docker: the host side of the directory bind-mounted "+
+			"at container.includeDir")
 	}
 	v.nginxSuffix(p+"includeSuffix", n.IncludeSuffix)
 	if v.nginxSuffix(p+"disabledSuffix", n.DisabledSuffix) && n.IncludeSuffix != "" &&
@@ -208,7 +222,11 @@ func (v validator) nginx(n NginxConfig, maxBodyBytes int64) {
 		v.failf(p+"disabledSuffix", "must not end in includeSuffix %q, or a disabled file would still match the "+
 			"include glob, got %q", n.IncludeSuffix, n.DisabledSuffix)
 	}
-	if !nginxServiceRE.MatchString(n.Service) {
+	// The service is not used with runtime docker. With runtime host the
+	// container section is not used either, so it is not checked (OQ-6).
+	if docker {
+		v.nginxContainer(p+"container.", n.Container)
+	} else if !nginxServiceRE.MatchString(n.Service) {
 		v.failf(p+"service", "must match %s, got %q", svcctl.ServiceNamePattern, n.Service)
 	}
 	v.positiveDuration(p+"testTimeout", n.TestTimeout)
@@ -218,6 +236,39 @@ func (v validator) nginx(n NginxConfig, maxBodyBytes int64) {
 	// A non-positive limits.maxBodyBytes is already reported on its own.
 	if maxBodyBytes > 0 && n.MaxConfigBytes > maxBodyBytes {
 		v.failf(p+"maxConfigBytes", "must be at most limits.maxBodyBytes (%d), got %d", maxBodyBytes, n.MaxConfigBytes)
+	}
+}
+
+// nginxContainer checks the container section of runtime docker. A name
+// carrying a NUL cannot match the pattern.
+func (v validator) nginxContainer(p string, c NginxContainerConfig) {
+	switch {
+	case c.Name == "":
+		v.failf(p+"name", "required with runtime: docker: the nginx container's name or ID, matching %s",
+			NginxContainerNamePattern)
+	case !nginxContainerRE.MatchString(c.Name):
+		v.failf(p+"name", "must match %s, got %q", NginxContainerNamePattern, c.Name)
+	}
+	if c.IncludeDir == "" {
+		v.fail(p+"includeDir", "required with runtime: docker: the directory nginx.conf includes, inside the "+
+			"container")
+	} else {
+		v.cleanAbsolute(p+"includeDir", c.IncludeDir)
+	}
+	v.cleanAbsolute(p+"nginx", c.Nginx)
+}
+
+// cleanAbsolute fails path unless p is an absolute path that Clean leaves
+// unchanged, with no NUL byte.
+func (v validator) cleanAbsolute(path, p string) {
+	switch {
+	case strings.IndexByte(p, 0) >= 0:
+		v.fail(path, "must not contain a NUL byte")
+	case !filepath.IsAbs(p):
+		v.failf(path, "must be an absolute path, got %q", p)
+	case filepath.Clean(p) != p:
+		v.failf(path, "must be a clean path, without a trailing slash, \"//\", \".\" or \"..\": got %q, "+
+			"want %q", p, filepath.Clean(p))
 	}
 }
 
