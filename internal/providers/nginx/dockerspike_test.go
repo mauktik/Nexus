@@ -4,8 +4,8 @@
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
 // Stubs of planning/nginx-docker-runtime/test-cases.md TC-S1, TC-S2, TC-S3, TC-S4, TC-S5, TC-S6,
-// TC-S7, TC-S8, TC-S9, TC-S10, TC-S11, TC-118, TC-119.
-// Owner work items: 1.4, 2.3, 5.1. Each test's body comment is the case's
+// TC-S7, TC-S8, TC-S9, TC-S10, TC-S11, TC-S13, TC-118, TC-119, TC-124, TC-125.
+// Owner work items: 1.4, 2.3, 5.1, 5.2. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
 // line. An un-skipped passing test is the GREEN signal (test-strategy.md,
@@ -92,8 +92,12 @@ func TestDockerSpikeVerdicts(t *testing.T) {
 		//   1. Recompute the verdict.
 		// Expected:
 		//   - `confirmed` when `joins`, `ok`, `hostname_ok`, `osrelease_ok` and `http_ok` are all `100`,
-		//     and there is no `error=` line. Otherwise `falsified`, with the error lines in the failure
-		//     message.
+		//     `host_http` is `refused` (the negative control: the marker port is not reachable from the
+		//     host's network namespace, so a joined dial that returns the marker was made inside the
+		//     container's; review F17), `join_port` is an integer in 1024 to 65535 other than 80, and there
+		//     is no `error=` line. Otherwise `falsified`, with the error lines in the failure message. A
+		//     `host_http` of `answered` is `falsified` with "the network check is vacuous: the host answers
+		//     on the marker port".
 		//   - `container_hostname` is the 12-hex scrubbed placeholder (TC-S9), and `image_os_id` is
 		//     non-empty.
 		//   - The recomputed verdict equals the README's A-1 row and is `confirmed`.
@@ -145,17 +149,48 @@ func TestDockerSpikeVerdicts(t *testing.T) {
 		//   - WI 2.3: A-7, A-9;
 		//   - WI 4.1 (Phase 4): A-7, A-9;
 		//   - WI 5.1: A-1, A-3;
-		//   - WI 5.2: A-1, A-3, A-4, A-27, A-28.
+		//   - WI 5.2: A-1, A-3, A-4, A-27, A-28, D-12 (review F16; TC-S13).
 		// Steps:
-		//   1. Compare the README's verdict table with the verdicts of TC-S2 to TC-S6.
+		//   1. Compare the README's verdict table with the verdicts of TC-S2 to TC-S6 and TC-S13.
 		//   2. For each gate row, read its assumptions' recomputed verdicts.
 		// Expected:
-		//   - The README lists exactly A-1, A-3, A-4, A-7, A-9, A-27 and A-28, each once, and each README
-		//     verdict equals the recomputed one.
+		//   - The README lists exactly A-1, A-3, A-4, A-7, A-9, A-27, A-28 and D-12, each once, and each
+		//     README verdict equals the recomputed one.
 		//   - Every gate row's assumptions are `confirmed`. A `falsified` one fails the test with "WI <n>
 		//     may not start: <A-x> is falsified; the architect revises WI <n> first". The test is the T0
 		//     recompute gate: `make check` fails while a readback is missing or a gated verdict is not
 		//     `confirmed`.
+	})
+
+	// nginx-docker-runtime TC-S13: D-12 is recomputed: the container's own masks are re-applied over
+	// the fresh procfs, and /proc/sys is read-only again
+	// Owner WI 1.4. Type: unit. Requirements: FR-11, CON-6 (review F16, D-12).
+	t.Run("D-12", func(t *testing.T) {
+		t.Skip("not implemented: nginx-docker-runtime TC-S13 (WI 1.4)")
+
+		// Setup: The committed readback. The spike container is a default, unprivileged one, so its inspect
+		// carries Docker's default lists. In the private copy of the container's mount namespace, after the
+		// fresh procfs mount, the probe applies the inspect's lists as runc does: `/dev/null` bound over a
+		// masked file, a read-only empty tmpfs over a masked directory, and a read-only bind remount of
+		// each read-only path, with `ENOENT` alone meaning "absent, skipped".
+		// Steps:
+		//   1. Recompute the verdict.
+		// Expected:
+		//   - `confirmed` when all of these hold, otherwise `falsified`:
+		//     - `masked_paths` contains `/proc/kcore`, `/proc/keys` and `/proc/timer_list`, and
+		//       `readonly_paths` contains `/proc/sys` and `/proc/sysrq-trigger` (the lists came from a real
+		//       inspect, not an empty or privileged one);
+		//     - `mask_apply` is `ok`;
+		//     - `post_mask_core_pattern_wronly` and `post_mask_sysrq_wronly` are both `EROFS`. The probe is
+		//       full root in the initial user namespace with every capability, so `EROFS` can come only
+		//       from the read-only remount, never from a permission check;
+		//     - `post_mask_kcore` is `devnull` or `ENOENT`.
+		//   - The recomputed verdict equals the README's D-12 row and is `confirmed` (an entry gate of WI
+		//     5.2; TC-S7).
+		//   - The two lists, parsed, equal the `HostConfig.MaskedPaths` and `HostConfig.ReadonlyPaths` of
+		//     the captured running-container inspect fixture of WI 2.1, in order (one real-shape source for
+		//     TC-120 and TC-121). If the capture's Engine differs from the spike's, the test logs both
+		//     Engine versions and compares only the `/proc` entries.
 	})
 }
 
@@ -171,7 +206,10 @@ func TestDockerSpikeGateRejectsDefects(t *testing.T) {
 	//   - a README verdict changed from `confirmed` to `falsified`;
 	//   - `proc-master.txt` `exe=/var/lib/docker/overlay2/x/merged/usr/sbin/nginx`;
 	//   - `exec-pid.txt` `ns_pid` changed to `host_ns_pid`'s value, and separately `after_exit_code=0`;
-	//   - `join.txt` `ok=99` with one `error=setns-mnt EINVAL` line;
+	//   - `join.txt` `ok=99` with one `error=setns-mnt EINVAL` line, and separately
+	//     `host_http=answered`;
+	//   - `procfs.txt` `post_mask_core_pattern_wronly=ok`, and separately `readonly_paths` without
+	//     `/proc/sys`;
 	//   - `procfs.txt` `pre_readlink_self=ok`;
 	//   - `devino.txt` `ctr_ino` incremented;
 	//   - `tmpfs.txt` `entries=` (empty) and separately `ctr_mountinfo_after` changed;
@@ -284,4 +322,45 @@ func TestSpikeProbeKillMatchesShipped(t *testing.T) {
 	//   - The two ordered lists are equal: `PidfdOpen`, then the identity reads (`ns/pid`, `exe`,
 	//     `cmdline`), then `PidfdSendSignal(…, SIGKILL)`.
 	//   - The probe's doc comment says the sequence must stay identical to `dockerexec_linux.go`.
+}
+
+// nginx-docker-runtime TC-124: The spike probe's checks use a bounded on-thread dial and stoppable
+// load goroutines
+// Owner WI 1.4. Type: unit. Requirements: CON-6, NFR-4 (review F17; rules `custom-http-client-timeout`, `goroutine-exit-paths`).
+func TestSpikeProbeDialAndGoroutineRules(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-124 (WI 1.4)")
+
+	// Setup: The probe source, parsed with `go/parser` (portable).
+	// Steps:
+	//   1. List its imports, every `net.Dialer` composite literal, every `SetDeadline` call, and every
+	//     `go` statement with the body of the function it starts.
+	// Expected:
+	//   - `net/http` is not imported.
+	//   - Every `net.Dialer` literal sets a non-zero `Timeout`, and the function holding each `Dial`
+	//     call also calls `SetDeadline` on the returned connection.
+	//   - Every `go` statement in the load section starts a function whose loop has a `select` with a
+	//     receive from a `stop` channel. The probe closes that channel, and waits on a
+	//     `sync.WaitGroup`, before it writes `join.txt`.
+	//   - A planted copy of the probe with an `http.Get`, and another with a `for { … }` load loop with
+	//     no `stop` receive, are each reported (negative control).
+}
+
+// nginx-docker-runtime TC-125: The spike probe's mask sequence is the one the shipped shadow child
+// applies
+// Owner WI 5.2. Type: unit. Requirements: CON-6, NFR-4 (review F16, D-12; the pattern of TC-118).
+func TestSpikeProbeMasksMatchShipped(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-125 (WI 5.2)")
+
+	// Setup: Both files, parsed with `go/parser` (portable).
+	// Steps:
+	//   1. List, in source order, the `unix.*` calls of both functions with their flag arguments, and
+	//     the errno each treats as "absent, skipped".
+	// Expected:
+	//   - The two ordered lists are equal: for a masked file `Mount("/dev/null", p, "", MS_BIND, "")`;
+	//     for a masked directory `Mount("tmpfs", p, "tmpfs", MS_RDONLY, …)`; for a read-only path
+	//     `Mount(p, p, "", MS_BIND|MS_REC, "")` then a remount with
+	//     `MS_BIND|MS_REMOUNT|MS_RDONLY|MS_REC` (the flags of the architect's D-12; this list follows
+	//     it).
+	//   - Both treat only `ENOENT` as skipped.
+	//   - The probe's doc comment says the sequence must stay identical to the shipped function.
 }

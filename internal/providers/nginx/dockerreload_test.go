@@ -235,7 +235,8 @@ func TestDockerLongestPathWithinBound(t *testing.T) {
 	//     then wrapped by a test-only recording `engineAPI` that logs, for each call, the method, the
 	//     time it started and returned, and `ctx.Deadline()`. The test is in package `nginx`, so it can
 	//     wrap `e.docker.target`'s field after construction. The controller and the exec tester share
-	//     that target, so every Engine call is recorded, `ExecAttach` included.
+	//     that target, so every Engine call is recorded, `ExecAttach` included. The decorator has one
+	//     test-only knob, `injectExtra`, used only by the negative controls (steps 5 and 6).
 	//   - The fake delays its answers so that the Engine calls of each step together take 90% of the
 	//     step's bound, and every call still answers inside its own bound. Each identification step
 	//     splits 0.9 S over its inspects, each kill takes 0.9 S, and each test splits 0.9 T over its
@@ -244,9 +245,23 @@ func TestDockerLongestPathWithinBound(t *testing.T) {
 	//     generation (rejected). The second, after the restore, is confirmed.
 	// Steps:
 	//   1. Run `docker:update` to B, and time it with `time.Since`.
-	//   2. Compute `maxRuntime` and `helperSlack` from the scaled settings in docker mode and in host
-	//     mode, through the production functions.
-	//   3. Repeat step 1 with the container stopped (A-20).
+	//   2. Compute the bound from the **unscaled** defaults: `bound = k × (maxRuntime(d) −
+	//     helperSlack)`, where `d` is `effectiveSettings(config.Default().Providers.Nginx.Settings, …)`
+	//     with `runtime: docker`, and `maxRuntime` and `helperSlack` are the production function and
+	//     constant (review F18).
+	//   3. Separately, compute `maxRuntime` from the **scaled** settings in docker mode and in host
+	//     mode, through the production function. These values are used only for the docker-equals-host
+	//     assertion, never for the bound.
+	//   4. Repeat step 1 with the container stopped (A-20).
+	//   5. Negative control A (the call budget catches one stray inspect): repeat step 1 with the
+	//     recording decorator in `injectExtra` mode for identification 1 only. Before it forwards the
+	//     first `ContainerInspect` of identification 1 (the first inspect whose `ctx.Deadline()`
+	//     differs from the previous inspect's), it makes one extra `ContainerInspect` of the same ID on
+	//     its own fresh `context.WithTimeout(context.Background(), S)`. The fake answers it after 0.9
+	//     S, as any inspect.
+	//   6. Negative control B (the elapsed bound catches the F10 shape): repeat step 1 with
+	//     `injectExtra` for both identifications, so each identification draws one extra fresh-S
+	//     inspect, as the pre-fix `requireRunning` and rollback re-inspect did.
 	// Expected:
 	//   - **Outcome.** The write fails `nginx-reload-failed`, the file is `sha256(A)` again, and the
 	//     rollback reload is `confirmed` (as TC-ERR27).
@@ -260,13 +275,31 @@ func TestDockerLongestPathWithinBound(t *testing.T) {
 	//     - each of the two kills: its own deadline, at most S;
 	//     - identification 2: 1 inspect (the `Status` by the pinned ID). `validate` makes none. So the
 	//       path makes 3 inspects in all.
-	//   - **Elapsed time.** The step-1 time is at most `k × (maxRuntime(defaults) − helperSlack)`,
-	//     which is 10.5 s at `k = 0.05`. The test computes the bound from the step-2 values, never as a
-	//     constant.
-	//   - In step 2, docker mode's `maxRuntime` equals host mode's for the same settings: docker mode
-	//     adds no time (A-26).
-	//   - Step 3 fails `dependency-unavailable` with nothing changed, and the recorded calls show no
+	//   - **Elapsed time.** The step-1 time is at most step 2's `bound`, with no `boundSlack` added
+	//     (the slack would swallow control B's 1.05 s overshoot). The test computes the bound from step
+	//     2 and never types it in. For orientation only (the test does not use these numbers): at `k =
+	//     0.05` the bound is 0.05 × (240 s − 30 s) = 10.5 s, and the fake's delays on this path sum to
+	//     6 × 0.9 × 1.5 s + 0.75 s (the rejected verify waits its whole scaled R) = 8.85 s, which
+	//     leaves 1.65 s for the real work.
+	//   - The bound must not come from the scaled settings. `helperMargin` (60 s) and `helperSlack` (30
+	//     s) are constants, so the scaled `maxRuntime − helperSlack` is 39 s at `k = 0.05`, which the
+	//     pre-fix path (about 315 s at the defaults, 15.75 s scaled) would pass (review F18).
+	//   - In step 3, docker mode's scaled `maxRuntime` equals host mode's for the same settings: docker
+	//     mode adds no time (A-26).
+	//   - Step 4 fails `dependency-unavailable` with nothing changed, and the recorded calls show no
 	//     inspect after `resolveMaster`'s `Status` (no separate `requireRunning`).
+	//   - **Negative control A.** The call-budget check, run on step 5's records through the same
+	//     function step 1 uses, fails and names the extra inspect: identification 1 has 3 inspects, or
+	//     an inspect whose deadline is outside its group. Its elapsed time (about 8.85 s + 1.35 s =
+	//     10.2 s) may stay under the bound, so one stray inspect is the call budget's to catch, not the
+	//     clock's. The test asserts only that the call-budget check fails.
+	//   - **Negative control B.** Step 6's elapsed time is greater than step 2's `bound` (the fake's
+	//     delays alone sum to 8.85 s + 2 × 1.35 s = 11.55 s, and a delay is a minimum, so this does not
+	//     depend on machine speed), and the call-budget check fails too. This shows the elapsed bound
+	//     rejects the F10 failure mode: one extra full-S budget per identification. A green step 1
+	//     beside a red-detecting step 6 is what makes the case non-tautological.
+	//   - The extra inspects of steps 5 and 6 come from the test's decorator, not from a production
+	//     seam.
 }
 
 // nginx-docker-runtime TC-114: A kill HUP that is delivered and then dropped is verified, not

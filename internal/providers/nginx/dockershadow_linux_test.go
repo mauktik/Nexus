@@ -4,7 +4,7 @@
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
 // Stubs of planning/nginx-docker-runtime/test-cases.md TC-79, TC-80, TC-81, TC-82, TC-83, TC-84,
-// TC-117, TC-ERR33, TC-ERR34, TC-ERR35, TC-ERR36, TC-ERR38, TC-ERR39.
+// TC-117, TC-121, TC-122, TC-ERR33, TC-ERR34, TC-ERR35, TC-ERR36, TC-ERR38, TC-ERR39, TC-ERR40.
 // Owner work items: 5.2, 5.3. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
@@ -252,4 +252,100 @@ func TestDockerShadowFdHygiene(t *testing.T) {
 	//   The architecture says the fakenginx that the shadow runs records `/proc/self/fd`. fakenginx has
 	//   no such record and no WI modifies `testdata/fakenginx`, so this case uses the TC-82 probe
 	//   instead (open item N-7).
+}
+
+// nginx-docker-runtime TC-121: The shadow nginx's /proc carries the container's masked and
+// read-only paths, and host init's root is not reachable
+// Owner WI 5.3. Type: integration (T0-root). Requirements: FR-11, CON-6, A-5 (review F16, D-12, D-7).
+func TestDockerShadowProcMasks(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-121 (WI 5.3)")
+
+	// Setup:
+	//   - TC-82's fake container, with TC-120's mask step, whose `/usr/sbin/nginx` is a copy of the
+	//     test binary. Its init sets its bounding set to `proc-master.txt`'s `cap_bnd` (the real
+	//     official-image master's set: Docker's default capabilities, without `CAP_SYS_PTRACE` or
+	//     `CAP_SYS_ADMIN`) instead of TC-82's two drops. The fake Engine answers the sandwich's
+	//     inspects with the captured running-container fixture, so the helper stages its
+	//     `HostConfig.MaskedPaths` and `HostConfig.ReadonlyPaths` into `shadow.json`'s `docker` member.
+	//   - The test writes the lists it expects into `/.nexus-capprobe` in the fake rootfs (JSON). When
+	//     the `TestMain` probe (TC-82) runs as `[nginx, -t]`, it also prints, from the shadow's own
+	//     `/proc`: one `ro <path> <errno or ok>` line per read-only path (an open-only `O_WRONLY` open,
+	//     closed at once), one `mask <path> devnull|tmpfs-ro-empty|ENOENT|other` line per masked path,
+	//     one `core_pattern <errno or ok>` line, and one `proc1root <errno or ok>` line for
+	//     `readlink("/proc/1/root")`.
+	//   - Subtest `default`: the fixture as captured.
+	//   - Subtest `from-inspect`: the fake Engine's inspect, and the fake init, carry the fixture's
+	//     lists with `/proc/version` appended to `MaskedPaths` and `/proc/cpuinfo` appended to
+	//     `ReadonlyPaths`. A shadow with a hard-coded copy of Docker's defaults fails this subtest.
+	//   - Subtest `ptrace-kept`: as `default`, but the fake init keeps `CAP_SYS_PTRACE` in its bounding
+	//     set (a container run with `--cap-add SYS_PTRACE`). It records the posture, and it is not a
+	//     pass condition for the masks (open item N-13).
+	// Steps:
+	//   1. Run `docker:add` with `whatIf` in each subtest.
+	//   2. Read the probe's lines.
+	// Expected:
+	//   - Every `ro` line is `EROFS`, or `ENOENT` for a path the fake container's own view (TC-120 step
+	//     1) also lacks.
+	//   - Every `mask` line is `devnull` for a file or `tmpfs-ro-empty` for a directory, or `ENOENT`
+	//     for a path the fake's own view also lacks. In `from-inspect`, `mask /proc/version devnull`
+	//     and `ro /proc/cpuinfo EROFS` are present.
+	//   - `core_pattern` is `EROFS`.
+	//   - In `default` and `from-inspect`, `proc1root` is `EACCES`. The shadow's procfs is the host PID
+	//     namespace's, so `/proc/1` is host init. The narrowed bounding set (A-5) lacks
+	//     `CAP_SYS_PTRACE` and is a strict subset of host init's, which fails the ptrace access check.
+	//     This is the one protection A-5 gives here, and it is asserted, not assumed.
+	//   - In `ptrace-kept`, `proc1root` is `ok` and the `ro` and `mask` lines are as in `default`. The
+	//     test asserts this exact result, so a change in the posture (for example a minimal `/proc`,
+	//     which would make it `ENOENT`) fails the case and is noticed. It is the residual risk N-13
+	//     reports, not a goal.
+	//   - The verdict is `valid: true`, so every mask was applied before the exec.
+	//   - The fake container's `/proc/1/mountinfo` and the host's mount table are unchanged (as TC-81):
+	//     the masks exist only in the child's private copy.
+}
+
+// nginx-docker-runtime TC-122: readShadowInput requires and validates the docker member's mask
+// lists
+// Owner WI 5.2. Type: unit. Requirements: FR-11 (review F16, D-12).
+func TestReadShadowInputDockerMasks(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-122 (WI 5.2)")
+
+	// Setup: TC-84's valid `shadow.json`, with `docker.maskedPaths` and `docker.readonlyPaths` from the
+	// captured inspect fixture. Variants:
+	//   - both lists `[]` (the shape of a privileged container's inspect);
+	//   - `maskedPaths` absent, and separately `readonlyPaths` absent;
+	//   - `null` for either;
+	//   - an entry `proc/kcore` (relative), `/proc/../etc/shadow` (not clean), `""`, and one with a NUL
+	//     byte.
+	// Steps:
+	//   1. Read each variant.
+	// Expected:
+	//   - The fixture-shaped one decodes, with both lists equal to the fixture's, in order.
+	//   - `[]` decodes as an empty list: the shadow then applies nothing, which is what the container
+	//     itself has.
+	//   - An absent or `null` list is refused, naming the field. Absence never means "no masks" (fail
+	//     closed).
+	//   - Each bad entry is refused, naming the field and the index.
+	//   - Host-mode `shadow.json` (no `docker` member) still decodes to exactly the base fields
+	//     (TC-12).
+}
+
+// nginx-docker-runtime TC-ERR40: A mask that cannot be applied stops the shadow before nginx runs
+// Owner WI 5.3. Type: integration (T0-root). Requirements: FR-11 (review F16, D-12: "Any failure is status `error`, and nothing is exec'd").
+func TestDockerShadowMaskFailure(t *testing.T) {
+	t.Skip("not implemented: nginx-docker-runtime TC-ERR40 (WI 5.3)")
+
+	// Setup: TC-121's fake container and probe. The fake Engine's inspect, and so the staged
+	// `shadow.json`, carry the fixture's lists plus one entry that passes TC-122's validation but
+	// cannot be applied: a path through a regular file, which fails with `ENOTDIR` and is not "absent".
+	//   - Subtest `readonly`: `/proc/version/x` appended to `ReadonlyPaths`.
+	//   - Subtest `masked`: `/proc/version/x` appended to `MaskedPaths`.
+	// Steps:
+	//   1. Run `docker:add` with `whatIf` in each subtest.
+	// Expected:
+	//   - The shadow's status is `error`, and the result is "could not run" naming `/proc/version/x`
+	//     and `ENOTDIR` (as TC-ERR38's could-not-run form).
+	//   - The probe printed nothing: no `Cap*`, `fds:`, `ro` or `mask` line. Nothing was exec'd.
+	//   - No candidate file remains in the include directory, the fake container's `/proc/1/mountinfo`
+	//     is unchanged, and the host's mount table is unchanged.
+	//   - No site was written (`whatIf`), and the include directory's tree hash is unchanged.
 }
