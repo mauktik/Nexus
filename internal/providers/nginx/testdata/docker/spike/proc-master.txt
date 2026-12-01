@@ -3,9 +3,9 @@
 # engine: 29.2.1
 # runc: 1.3.4
 # image-digest: nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
-# date: 2026-11-29
-# command: readlink, tr, awk and cat of host /proc/9918; docker inspect nginx
-pid=9918
+# date: 2026-12-01
+# command: readlink, tr, awk and cat of host /proc/397831; docker inspect nginx
+pid=397831
 exe=/usr/sbin/nginx
 ns_pid=pid:[4026532383]
 ns_mnt=mnt:[4026532379]

@@ -14,6 +14,14 @@
 // every platform without root or an Engine. The verdicts are recomputed
 // from the readbacks under testdata/docker/spike/ by WI 1.4's rules, and the
 // README's verdicts are compared with them, never the other way round.
+//
+// The verdicts that read the exec'd stand-in apply the liveness rule
+// (standLive): a child that died before its execve is a zombie whose other
+// readings prove nothing. The negative control confine-pdeathsig.txt is the
+// same confinement run on the same container by probe confine
+// --neg-pdeathsig, with the fork's Pdeathsig that WI 1.4's first run
+// falsified; its verdicts are recomputed too, and it must be rejected
+// (Replanning (spike, WI 1.4)).
 
 package nginx
 
@@ -23,6 +31,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/scanner"
 	"go/token"
 	"net/netip"
@@ -39,20 +48,37 @@ import (
 
 const (
 	spikeDirRel = "testdata/docker/spike"
-	// spikeDiagReadback is the diagnostic confine run without Pdeathsig. It
-	// has a provenance header and a README row and is scrubbed like the
-	// others, but it gates nothing (README.md, "Diagnostic").
-	spikeDiagReadback = "confine-no-pdeathsig.txt"
-	tmpfsMagic        = 0x01021994 // TMPFS_MAGIC, statfs(2)
+	// spikeNegReadback is the negative control: the confine run with the
+	// fork's Pdeathsig, which WI 1.4's first run falsified. It has a
+	// provenance header and a README row and is scrubbed like the others,
+	// but it gates nothing (README.md, "Negative control").
+	spikeNegReadback = "confine-pdeathsig.txt"
+	tmpfsMagic       = 0x01021994 // TMPFS_MAGIC, statfs(2)
 )
 
 var (
 	spikeReadbacks   = []string{"env.txt", "proc-master.txt", "exec-pid.txt", "join.txt", "confine.txt", "devino.txt", "tmpfs.txt"}
 	spikeHeaderKeys  = []string{"host-kind", "kernel", "engine", "runc", "image-digest", "date", "command"}
-	spikeAssumptions = []string{"A-1", "A-3", "A-4", "A-5", "A-7", "A-9", "A-27", "A-28", "A-40", "A-41", "A-43", "A-44", "A-45", "A-46", "A-47"}
-	// spikeDiagAssumptions are the ones the diagnostic run recomputes: those
-	// that read confine.txt.
-	spikeDiagAssumptions = []string{"A-3", "A-5", "A-40", "A-41", "A-43", "A-44", "A-45", "A-46", "A-47"}
+	spikeAssumptions = []string{"A-1", "A-3", "A-4", "A-5", "A-7", "A-9", "A-27", "A-28", "A-40", "A-41", "A-43", "A-44", "A-45", "A-46", "A-47", "A-48"}
+	// spikeRetiredReadbacks are files of earlier formats that must not be
+	// present: D-12's procfs.txt, and the first run's diagnostic.
+	spikeRetiredReadbacks = []string{"procfs.txt", "confine-no-pdeathsig.txt"}
+	// spikeNegAssumptions are the ones the negative control recomputes,
+	// those that read confine.txt, with the outcomes it must give. A-48 has
+	// none: a zombie keeps its process group (N-21). A-46 is falsified or,
+	// without AppArmor, not-exercised. A-45 stays confirmed: the cgroup
+	// entry happens before the fork.
+	spikeNegAssumptions = []spikeNegOutcome{
+		{"A-3", []string{"falsified"}},
+		{"A-5", []string{"falsified"}},
+		{"A-40", []string{"falsified"}},
+		{"A-41", []string{"falsified"}},
+		{"A-43", []string{"falsified"}},
+		{"A-44", []string{"falsified"}},
+		{"A-45", []string{"confirmed"}},
+		{"A-46", []string{"falsified", "not-exercised"}},
+		{"A-47", []string{"falsified"}},
+	}
 	spikePlaceholderID   = strings.Repeat("0123456789abcdef", 4)
 	spikePlaceholderHost = spikePlaceholderID[:12]
 	// spikeHashKeys are tmpfs.txt's sha256 values, the only 64-hex strings
@@ -69,7 +95,14 @@ var spikeGateTable = []struct {
 	{"2.3", []string{"A-7", "A-9"}},
 	{"4.1", []string{"A-7", "A-9"}},
 	{"5.1", []string{"A-1", "A-3", "A-43"}},
-	{"5.2", []string{"A-1", "A-3", "A-4", "A-5", "A-27", "A-28", "A-40", "A-41", "A-43", "A-44", "A-45", "A-46", "A-47"}},
+	{"5.2", []string{"A-1", "A-3", "A-4", "A-5", "A-27", "A-28", "A-40", "A-41", "A-43", "A-44", "A-45", "A-46", "A-47", "A-48"}},
+}
+
+// spikeNegOutcome is an assumption the negative control recomputes, with
+// the verdicts it may give.
+type spikeNegOutcome struct {
+	id   string
+	want []string
 }
 
 type spikeFile struct {
@@ -172,16 +205,13 @@ func parseSpikeFile(b []byte) *spikeFile {
 	return f
 }
 
-// loadSpike reads the readbacks, the diagnostic readback when present, and
-// README.md.
+// loadSpike reads the seven readbacks, the negative control and README.md.
 func loadSpike(dir string) *spikeData {
 	d := &spikeData{files: map[string]*spikeFile{}}
-	for _, name := range append(slices.Clone(spikeReadbacks), spikeDiagReadback) {
+	for _, name := range spikeAllReadbacks() {
 		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
-			if name != spikeDiagReadback {
-				d.load = append(d.load, fmt.Sprintf("%s: missing readback (%v)", name, err))
-			}
+			d.load = append(d.load, fmt.Sprintf("%s: missing readback (%v)", name, err))
 			continue
 		}
 		d.files[name] = parseSpikeFile(b)
@@ -192,6 +222,11 @@ func loadSpike(dir string) *spikeData {
 	}
 	d.readme = string(b)
 	return d
+}
+
+// spikeAllReadbacks is the seven readbacks and the negative control.
+func spikeAllReadbacks() []string {
+	return append(slices.Clone(spikeReadbacks), spikeNegReadback)
 }
 
 // v is file's value of key, or a marker that fails every comparison.
@@ -248,11 +283,7 @@ func spikeTable(readme, first string) [][]string {
 func spikeProvenanceProblems(d *spikeData) []string {
 	p := slices.Clone(d.load)
 	rows := spikeTable(d.readme, "File")
-	names := slices.Clone(spikeReadbacks)
-	if d.files[spikeDiagReadback] != nil {
-		names = append(names, spikeDiagReadback)
-	}
-	for _, name := range names {
+	for _, name := range spikeAllReadbacks() {
 		f := d.files[name]
 		if f == nil {
 			continue
@@ -298,6 +329,71 @@ func spikeProvenanceProblems(d *spikeData) []string {
 	if aa := d.v("env.txt", "apparmor"); aa != "Y" && aa != "N" && aa != "absent" {
 		p = append(p, fmt.Sprintf("env.txt apparmor=%s, want Y, N or absent", aa))
 	}
+	return append(p, spikeOneRunProblems(d)...)
+}
+
+// spikeOneRunProblems checks that the eight files come from one run on one
+// container: the same host and image in every header, the master's PID in
+// both confine commands, and the negative control marked as such.
+func spikeOneRunProblems(d *spikeData) []string {
+	var p []string
+	ref := d.files["env.txt"]
+	for _, name := range spikeAllReadbacks() {
+		f := d.files[name]
+		if f == nil || ref == nil || name == "env.txt" {
+			continue
+		}
+		for _, k := range []string{"host-kind", "kernel", "engine", "runc", "image-digest"} {
+			if f.header[k] != ref.header[k] {
+				p = append(p, fmt.Sprintf("%s: header %s %q differs from env.txt's %q: the readbacks are not from one run", name, k, f.header[k], ref.header[k]))
+			}
+		}
+	}
+	pid := d.v("proc-master.txt", "pid")
+	for _, name := range []string{"confine.txt", spikeNegReadback} {
+		f := d.files[name]
+		if f == nil {
+			continue
+		}
+		m := regexp.MustCompile(`--pid (\S+)`).FindStringSubmatch(f.header["command"])
+		if m == nil || m[1] != pid {
+			p = append(p, fmt.Sprintf("%s: the command's --pid is not proc-master.txt's pid %s: %s", name, pid, f.header["command"]))
+		}
+	}
+	if f := d.files[spikeNegReadback]; f != nil {
+		if !strings.HasSuffix(f.header["command"], " --neg-pdeathsig") {
+			p = append(p, fmt.Sprintf("%s: the command does not end in --neg-pdeathsig: %s", spikeNegReadback, f.header["command"]))
+		}
+		if len(f.lines) == 0 || f.lines[0] != "neg=pdeathsig" {
+			first := "<empty>"
+			if len(f.lines) > 0 {
+				first = f.lines[0]
+			}
+			p = append(p, fmt.Sprintf("%s: the first body line is %s, want neg=pdeathsig (key neg)", spikeNegReadback, first))
+		}
+	}
+	return p
+}
+
+// spikeGatedRunProblems checks that confine.txt is the gated run, forked
+// without Pdeathsig: no flag after --sleep <path> in its command, and no neg
+// or diag key in its body (TC-S5).
+func spikeGatedRunProblems(d *spikeData) []string {
+	f := d.files["confine.txt"]
+	if f == nil {
+		return nil
+	}
+	var p []string
+	if m := regexp.MustCompile(`--sleep \S+(.*)$`).FindStringSubmatch(f.header["command"]); m == nil {
+		p = append(p, fmt.Sprintf("confine.txt is not the gated run: its command has no --sleep <path>: %s", f.header["command"]))
+	} else if rest := strings.TrimSpace(m[1]); rest != "" {
+		p = append(p, fmt.Sprintf("confine.txt is not the gated run: %s after --sleep <path>", rest))
+	}
+	for _, k := range []string{"neg", "diag"} {
+		if v, ok := f.kv[k]; ok {
+			p = append(p, fmt.Sprintf("confine.txt is not the gated run: %s=%s", k, v))
+		}
+	}
 	return p
 }
 
@@ -311,11 +407,15 @@ func spikeExtraFileProblems(dir string) []string {
 	}
 	for _, e := range ents {
 		n := e.Name()
-		if n == "procfs.txt" {
+		switch n {
+		case "procfs.txt":
 			p = append(p, "procfs.txt: D-12's readback is present; D-13 replaced it with confine.txt")
 			continue
+		case "confine-no-pdeathsig.txt":
+			p = append(p, "confine-no-pdeathsig.txt: the first run's diagnostic is present; the re-run's confine.txt is that sequence")
+			continue
 		}
-		if strings.HasSuffix(n, ".txt") && !slices.Contains(spikeReadbacks, n) && n != spikeDiagReadback {
+		if strings.HasSuffix(n, ".txt") && !slices.Contains(spikeAllReadbacks(), n) {
 			p = append(p, fmt.Sprintf("%s: not a readback of the format", n))
 		}
 	}
@@ -365,12 +465,16 @@ func spikeCSV(s string) []string {
 	return strings.Split(s, ",")
 }
 
+// spikeErrnoRe is an errno name, such as ENOENT or ESRCH: the probe could
+// not read the stand-in.
+var spikeErrnoRe = regexp.MustCompile(`^E[A-Z0-9]+$`)
+
 // standLive checks that the stand-in was a live exec of exec_path when the
 // probe read it: a child that died before its execve is a zombie whose
 // other readings are not those of the exec'd process.
 func (c *spikeCheck) standLive() {
 	st, exe, want := c.d.v("confine.txt", "stand_state"), c.d.v("confine.txt", "stand_exe"), c.d.v("exec-pid.txt", "exec_path")
-	if strings.HasPrefix(st, "Z") || strings.HasPrefix(st, "X") || strings.HasPrefix(st, "<") || (exe != want && exe != want+" (deleted)") {
+	if strings.HasPrefix(st, "Z") || strings.HasPrefix(st, "X") || strings.HasPrefix(st, "<") || spikeErrnoRe.MatchString(st) || (exe != want && exe != want+" (deleted)") {
 		c.failf("confine.txt stand_state=%s, stand_exe=%s: the forked stand-in did not reach its execve of %s, so its readings are not an exec'd process's", st, exe, want)
 	}
 }
@@ -578,6 +682,16 @@ func spikeVerdicts(d *spikeData, toolchain string) map[string]spikeVerdict {
 		c.failf("%s nginx_t_tail=%q, want it to contain \"test is successful\"", cf, tail)
 	}
 	v["A-41"] = c.verdict()
+
+	// A-48: no liveness rule, since a zombie keeps its process group.
+	c = check()
+	pg, sg := d.v(cf, "probe_pgrp"), d.v(cf, "stand_pgrp")
+	if n, err := strconv.Atoi(pg); err != nil || n <= 0 {
+		c.failf("%s probe_pgrp=%s, stand_pgrp=%s: probe_pgrp is not a positive integer", cf, pg, sg)
+	} else if sg != pg {
+		c.failf("%s stand_pgrp=%s, want probe_pgrp=%s: the fork did not keep the caller's process group", cf, sg, pg)
+	}
+	v["A-48"] = c.verdict()
 	return v
 }
 
@@ -698,29 +812,43 @@ func spikeGateProblems(d *spikeData, v map[string]spikeVerdict) (problems, logs 
 	return problems, slices.Compact(logs)
 }
 
-// spikeDiagProblems compares the README's diagnostic table with the
-// verdicts recomputed with the diagnostic run's body as confine.txt.
-func spikeDiagProblems(d *spikeData, toolchain string) []string {
-	if d.files[spikeDiagReadback] == nil {
-		return nil
-	}
-	v := spikeVerdicts(d.withConfine(spikeDiagReadback), toolchain)
+// spikeNegControlProblems recomputes the verdicts with the negative
+// control's body as confine.txt, requires each to be its expected outcome,
+// and compares the README's "Negative control" table with them (TC-S13).
+func spikeNegControlProblems(d *spikeData, toolchain string) []string {
 	var p []string
-	seen := map[string]bool{}
-	for _, r := range spikeTable(d.readme, "Diagnostic") {
-		seen[r[0]] = true
-		want, ok := v[r[0]]
-		if !ok || !slices.Contains(spikeDiagAssumptions, r[0]) {
-			p = append(p, fmt.Sprintf("README.md: diagnostic row %s is not a confine.txt assumption", r[0]))
+	if len(spikeTable(d.readme, "Diagnostic")) > 0 {
+		p = append(p, "README.md: the first run's Diagnostic table is present; the re-run has a Negative control table")
+	}
+	if d.files[spikeNegReadback] == nil {
+		return append(p, spikeNegReadback+": missing readback; the negative control cannot be recomputed")
+	}
+	v := spikeVerdicts(d.withConfine(spikeNegReadback), toolchain)
+	for _, a := range spikeNegAssumptions {
+		got := v[a.id].status
+		if slices.Contains(a.want, got) {
 			continue
 		}
-		if r[len(r)-1] != want.status {
-			p = append(p, fmt.Sprintf("README.md: the diagnostic %s verdict is %s, %s gives %s", r[0], r[len(r)-1], spikeDiagReadback, want))
+		if a.id == "A-45" {
+			p = append(p, fmt.Sprintf("the negative control falsifies A-45, which the fork does not touch: %s", v[a.id]))
+			continue
+		}
+		p = append(p, fmt.Sprintf("the negative control does not bite: %s is %s with %s", a.id, got, spikeNegReadback))
+	}
+	seen := map[string]int{}
+	for _, r := range spikeTable(d.readme, "Negative control") {
+		seen[r[0]]++
+		if !slices.ContainsFunc(spikeNegAssumptions, func(a spikeNegOutcome) bool { return a.id == r[0] }) {
+			p = append(p, fmt.Sprintf("README.md: negative-control row %s is not a confine.txt assumption", r[0]))
+			continue
+		}
+		if got := v[r[0]].status; r[len(r)-1] != got {
+			p = append(p, fmt.Sprintf("README.md: the negative-control %s verdict is %s, %s gives %s", r[0], r[len(r)-1], spikeNegReadback, got))
 		}
 	}
-	for _, a := range spikeDiagAssumptions {
-		if !seen[a] {
-			p = append(p, fmt.Sprintf("README.md: no diagnostic row for %s", a))
+	for _, a := range spikeNegAssumptions {
+		if seen[a.id] != 1 {
+			p = append(p, fmt.Sprintf("README.md: %d negative-control rows for %s, want 1", seen[a.id], a.id))
 		}
 	}
 	return p
@@ -791,16 +919,24 @@ func spikeScanText(name string, b []byte) string {
 	return out.String()
 }
 
+// spikeSelfHost is the scanning machine's hostname (its first label, lower
+// case) when the scrub looks for it, else "". The exemption (N-22): a
+// label shorter than 6 characters cannot be told from common words in the
+// readbacks and the source, a 12-hex label is a container's default
+// hostname (the placeholder's form), and localhost has its own rule.
+func spikeSelfHost() string {
+	self, _ := os.Hostname()
+	self = strings.ToLower(strings.SplitN(self, ".", 2)[0])
+	if len(self) < 6 || regexp.MustCompile(`^[0-9a-f]{12}$`).MatchString(self) || self == "localhost" {
+		return ""
+	}
+	return self
+}
+
 // spikeScrubProblems scans every file under dir (CON-1).
 func spikeScrubProblems(dir string) []string {
 	var p []string
-	self, _ := os.Hostname()
-	self = strings.ToLower(strings.SplitN(self, ".", 2)[0])
-	// A host name worth looking for: not a short word, not a container's
-	// 12-hex default.
-	if len(self) < 6 || regexp.MustCompile(`^[0-9a-f]{12}$`).MatchString(self) || self == "localhost" {
-		self = ""
-	}
+	self := spikeSelfHost()
 	err := filepath.WalkDir(dir, func(path string, e os.DirEntry, err error) error {
 		if err != nil || e.IsDir() {
 			return err
@@ -840,7 +976,7 @@ func spikeScrubProblems(dir string) []string {
 				switch {
 				case m == spikePlaceholderID:
 				case strings.HasSuffix(line[:loc[0]], "sha256:"):
-				case strings.HasSuffix(rel, ".txt") && slices.Contains(spikeHashKeys, key):
+				case rel == "tmpfs.txt" && slices.Contains(spikeHashKeys, key):
 				default:
 					p = append(p, fmt.Sprintf("%s: 64-hex string %s… in %s is not the placeholder container ID", at, m[:12], key))
 				}
@@ -895,7 +1031,8 @@ func spikeProblems(dir, toolchain string) []string {
 	p = append(p, spikeReadmeVerdictProblems(d, v)...)
 	gates, _ := spikeGateProblems(d, v)
 	p = append(p, gates...)
-	p = append(p, spikeDiagProblems(d, toolchain)...)
+	p = append(p, spikeGatedRunProblems(d)...)
+	p = append(p, spikeNegControlProblems(d, toolchain)...)
 	p = append(p, spikeScrubProblems(dir)...)
 	return p
 }
@@ -977,6 +1114,9 @@ func TestDockerSpikeVerdicts(t *testing.T) {
 	// join, resolves only under the setup procfs, and the setup procfs is
 	// detached unseen. Requirements: FR-11 (D-7, D-13).
 	t.Run("A-3 and A-4", func(t *testing.T) {
+		for _, p := range spikeGatedRunProblems(d) {
+			t.Error(p)
+		}
 		spikeAssumptionsHold(t, d, v, "A-3", "A-4")
 	})
 
@@ -999,21 +1139,30 @@ func TestDockerSpikeVerdicts(t *testing.T) {
 		for _, p := range gates {
 			t.Error(p)
 		}
-		for _, p := range spikeDiagProblems(d, toolchain) {
-			t.Error(p)
-		}
 	})
 
 	// nginx-docker-runtime TC-S13: D-13, a stand-in forked by the shipped
 	// sequence is in the container's PID and IPC namespaces and cgroup, holds
 	// the master's capability set under no_new_privs and the filter, sees
 	// the container's masked /proc and cannot open a host block device; the
-	// image's nginx -t passes. Requirements: FR-11, CON-6, OQ-3 (revised).
+	// image's nginx -t passes; the stand-in is live and in the probe's
+	// process group (A-48). Requirements: FR-11, CON-6, OQ-3 (revised).
 	t.Run("D-13", func(t *testing.T) {
 		for _, p := range in["D-13"] {
 			t.Error(p)
 		}
-		spikeAssumptionsHold(t, d, v, "A-5", "A-40", "A-41", "A-44", "A-45", "A-46", "A-47")
+		spikeAssumptionsHold(t, d, v, "A-5", "A-40", "A-41", "A-44", "A-45", "A-46", "A-47", "A-48")
+	})
+
+	// nginx-docker-runtime TC-S13: the negative control. confine-pdeathsig.txt,
+	// the fork with the Pdeathsig the first run falsified, is rejected by the
+	// liveness rule, and the README's "Negative control" table is the
+	// recomputed one. Requirements: FR-11, CON-6 (A-2; Replanning (spike,
+	// WI 1.4)).
+	t.Run("negative control", func(t *testing.T) {
+		for _, p := range spikeNegControlProblems(d, toolchain) {
+			t.Error(p)
+		}
 	})
 }
 
@@ -1115,45 +1264,14 @@ func spikeSetReadmeVerdicts(t *testing.T, dir, first string, v map[string]string
 }
 
 // spikeGreenBaseline copies the committed spike directory to a temp
-// directory that passes every check. When the committed verdicts do not,
-// confine.txt's body is replaced by the diagnostic run's (its header kept)
-// and the README's verdict column by the recomputed verdicts: the defects
-// below are each measured against a copy in which nothing else fails.
+// directory. It is not repaired from another readback: a committed directory
+// that fails its own checks fails here at once.
 func spikeGreenBaseline(t *testing.T, toolchain string) string {
 	t.Helper()
 	dst := t.TempDir()
 	spikeCopyDir(t, spikeDir(t), dst)
-	if len(spikeProblems(dst, toolchain)) == 0 {
-		return dst
-	}
-	diag, err := os.ReadFile(filepath.Join(dst, spikeDiagReadback))
-	if err != nil {
-		t.Fatalf("the committed spike directory fails its checks and has no %s to build a passing copy from", spikeDiagReadback)
-	}
-	var body []string
-	for _, l := range strings.Split(strings.TrimSuffix(string(diag), "\n"), "\n") {
-		if !strings.HasPrefix(l, "#") && !strings.HasPrefix(l, "diag=") {
-			body = append(body, l)
-		}
-	}
-	var header []string
-	spikeEdit(t, dst, "confine.txt", func(l string) (string, bool) {
-		if strings.HasPrefix(l, "#") {
-			header = append(header, l)
-		}
-		return l, strings.HasPrefix(l, "#")
-	})
-	if err := os.WriteFile(filepath.Join(dst, "confine.txt"), []byte(strings.Join(append(header, body...), "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	v := spikeVerdicts(loadSpike(dst), toolchain)
-	cells := map[string]string{}
-	for a, s := range v {
-		cells[a] = s.status
-	}
-	spikeSetReadmeVerdicts(t, dst, "Assumption", cells)
 	if p := spikeProblems(dst, toolchain); len(p) != 0 {
-		t.Fatalf("the baseline copy does not pass:\n%s", strings.Join(p, "\n"))
+		t.Fatalf("the committed spike directory fails its checks: %s", strings.Join(p, "\n"))
 	}
 	return dst
 }
@@ -1170,6 +1288,34 @@ func TestDockerSpikeGateRejectsDefects(t *testing.T) {
 	ino, _ := strconv.ParseUint(val("devino.txt", "ctr_ino"), 10, 64)
 	set := func(file, key, value string) func(*testing.T, string) {
 		return func(t *testing.T, dir string) { spikeSet(t, dir, file, key, value) }
+	}
+	// notLive is what a stand-in that did not reach its execve must falsify.
+	notLive := func(key string) (want, without []string) {
+		want = []string{key, "did not reach its execve", "A-5 is falsified", "A-40 is falsified", "A-44 is falsified"}
+		if aaExercised(bd) {
+			return append(want, "A-46 is falsified"), nil
+		}
+		return want, []string{"A-46 is falsified"}
+	}
+	zombieWant, zombieWithout := notLive("confine.txt stand_state=Z (zombie)")
+	noExeWant, noExeWithout := notLive("stand_exe=ENOENT")
+	esrchWant, esrchWithout := notLive("confine.txt stand_state=ESRCH")
+	noStateWant, noStateWithout := notLive("confine.txt stand_state=<missing>")
+	pgrp, _ := strconv.Atoi(val("confine.txt", "probe_pgrp"))
+	var othersFalsified []string
+	for _, a := range spikeAssumptions {
+		if a != "A-48" {
+			othersFalsified = append(othersFalsified, a+" is falsified")
+		}
+	}
+	// negBites are the assumptions the negative control must falsify.
+	negBites := []string{"A-3", "A-5", "A-40", "A-41", "A-43", "A-44", "A-47"}
+	if aaExercised(bd) {
+		negBites = append(negBites, "A-46")
+	}
+	var notBitten []string
+	for _, a := range negBites {
+		notBitten = append(notBitten, "the negative control does not bite: "+a+" is confirmed with confine-pdeathsig.txt")
 	}
 	cases := []struct {
 		name    string
@@ -1245,6 +1391,64 @@ func TestDockerSpikeGateRejectsDefects(t *testing.T) {
 		}, []string{"procfs.txt: D-12's readback is present"}, nil},
 		{"container ID in env.txt", func(t *testing.T, dir string) { spikeAppend(t, dir, "env.txt", "container_id="+other64) }, []string{"env.txt:", "64-hex string fedcba987654… in container_id is not the placeholder"}, nil},
 		{"container ID in stand_cgroup", set("confine.txt", "stand_cgroup", "0::/docker/"+other64), []string{"confine.txt:", "in stand_cgroup is not the placeholder", "A-45 is falsified"}, nil},
+
+		// Added at the replanning (Replanning (spike, WI 1.4)): the liveness
+		// rule, A-48, and the gated run.
+		{"stand-in is a zombie", set("confine.txt", "stand_state", "Z (zombie)"), zombieWant, zombieWithout},
+		{"stand-in has no exe", set("confine.txt", "stand_exe", "ENOENT"), noExeWant, noExeWithout},
+		{"stand-in gone when read", set("confine.txt", "stand_state", "ESRCH"), esrchWant, esrchWithout},
+		{"no stand_state", func(t *testing.T, dir string) {
+			spikeEdit(t, dir, "confine.txt", func(l string) (string, bool) { return l, !strings.HasPrefix(l, "stand_state=") })
+		}, noStateWant, noStateWithout},
+		{"stand-in in another process group", set("confine.txt", "stand_pgrp", strconv.Itoa(pgrp+1)), []string{"confine.txt stand_pgrp=" + strconv.Itoa(pgrp+1), "WI 5.2 may not start: A-48 is falsified"}, othersFalsified},
+		{"probe_pgrp not positive", set("confine.txt", "probe_pgrp", "0"), []string{"confine.txt probe_pgrp=0", "A-48 is falsified"}, nil},
+		{"neg key in confine.txt", func(t *testing.T, dir string) { spikeAppend(t, dir, "confine.txt", "neg=pdeathsig") }, []string{"confine.txt is not the gated run: neg=pdeathsig"}, nil},
+		{"diag key in confine.txt", func(t *testing.T, dir string) { spikeAppend(t, dir, "confine.txt", "diag=no-pdeathsig") }, []string{"confine.txt is not the gated run: diag=no-pdeathsig"}, nil},
+		{"confine.txt command with --neg-pdeathsig", func(t *testing.T, dir string) {
+			spikeEdit(t, dir, "confine.txt", func(l string) (string, bool) {
+				if strings.HasPrefix(l, "# command:") {
+					return l + " --neg-pdeathsig", true
+				}
+				return l, true
+			})
+		}, []string{"confine.txt is not the gated run: --neg-pdeathsig after --sleep <path>"}, nil},
+
+		// The negative control (TC-S13).
+		{"negative control removed", func(t *testing.T, dir string) { must(t, os.Remove(filepath.Join(dir, spikeNegReadback))) }, []string{"confine-pdeathsig.txt: missing readback"}, nil},
+		{"negative control not marked", set(spikeNegReadback, "neg", "none"), []string{"confine-pdeathsig.txt: the first body line is neg=none, want neg=pdeathsig (key neg)"}, nil},
+		{"negative control does not bite", func(t *testing.T, dir string) {
+			var header, body []string
+			spikeEdit(t, dir, spikeNegReadback, func(l string) (string, bool) {
+				if strings.HasPrefix(l, "#") {
+					header = append(header, l)
+				}
+				return l, true
+			})
+			spikeEdit(t, dir, "confine.txt", func(l string) (string, bool) {
+				if !strings.HasPrefix(l, "#") {
+					body = append(body, l)
+				}
+				return l, true
+			})
+			all := append(append(header, "neg=pdeathsig"), body...)
+			must(t, os.WriteFile(filepath.Join(dir, spikeNegReadback), []byte(strings.Join(all, "\n")+"\n"), 0o644))
+		}, notBitten, nil},
+		{"README negative-control verdict changed", func(t *testing.T, dir string) {
+			spikeSetReadmeVerdicts(t, dir, "Negative control", map[string]string{"A-44": "confirmed"})
+		}, []string{"README.md: the negative-control A-44 verdict is confirmed, confine-pdeathsig.txt gives falsified"}, nil},
+		{"README Diagnostic table", func(t *testing.T, dir string) {
+			spikeEdit(t, dir, "README.md", func(l string) (string, bool) {
+				if strings.HasPrefix(strings.TrimSpace(l), "| Negative control |") {
+					return strings.Replace(l, "| Negative control |", "| Diagnostic |", 1), true
+				}
+				return l, true
+			})
+		}, []string{"README.md: the first run's Diagnostic table is present; the re-run has a Negative control table"}, nil},
+		{"first run's diagnostic present", func(t *testing.T, dir string) {
+			b, err := os.ReadFile(filepath.Join(dir, spikeNegReadback))
+			must(t, err)
+			must(t, os.WriteFile(filepath.Join(dir, "confine-no-pdeathsig.txt"), bytes.Replace(b, []byte("\nneg=pdeathsig\n"), []byte("\ndiag=no-pdeathsig\n"), 1), 0o644))
+		}, []string{"confine-no-pdeathsig.txt: the first run's diagnostic is present; the re-run's confine.txt is that sequence"}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1288,21 +1492,41 @@ func TestDockerSpikeScrub(t *testing.T) {
 		t.Error(p)
 	}
 	// Negative control: each planted leak is reported.
-	for _, leak := range []string{
+	leaks := []string{
 		"ip=10.1.2.3", "ip6=fd00::1", "host=nas.lan", "url=https://files.internal/x", "path=/home/devuser/x",
 		"path=/Users/devuser/x", "id=" + strings.Repeat("fedcba9876543210", 4), "mail=user@example.com",
-		"work=/tmp/tmp.AbC123",
-	} {
+		"work=/tmp/tmp.AbC123", "host=localhost",
+	}
+	if self := spikeSelfHost(); self != "" {
+		leaks = append(leaks, "host="+self)
+	} else {
+		t.Log("this machine's hostname is exempt from the scrub (shorter than 6 characters or a 12-hex container default, N-22): its plant is skipped")
+	}
+	for _, leak := range leaks {
 		dir := t.TempDir()
 		must(t, os.WriteFile(filepath.Join(dir, "env.txt"), []byte(leak+"\n"), 0o644))
 		if len(spikeScrubProblems(dir)) == 0 {
 			t.Errorf("the planted %q is not reported", leak)
 		}
 	}
+	// Allowed control: nothing is reported.
 	dir := t.TempDir()
-	must(t, os.WriteFile(filepath.Join(dir, "env.txt"), []byte("image_digest=nginx@sha256:"+strings.Repeat("ab", 32)+"\nhost=127.0.0.1 ::1 0.0.0.0 192.0.2.7 2001:db8::5\nid="+spikePlaceholderID+"\n"), 0o644))
+	hash := strings.Repeat("ab", 32)
+	must(t, os.WriteFile(filepath.Join(dir, "env.txt"), []byte("image_digest=nginx@sha256:"+hash+"\nhost=127.0.0.1 ::1 0.0.0.0 192.0.2.7 2001:db8::5\nid="+spikePlaceholderID+"\n"), 0o644))
+	var tmpfs strings.Builder
+	for _, k := range spikeHashKeys {
+		tmpfs.WriteString(k + "=" + hash + "\n")
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "tmpfs.txt"), []byte(tmpfs.String()), 0o644))
+	must(t, os.WriteFile(filepath.Join(dir, "probe.go"), []byte("package main\n\nimport \"golang.org/x/sys/unix\"\n\ntype nsFiles struct{ net int }\n\nfunc f(ns nsFiles) int { return ns.net + unix.CLONE_NEWNET }\n"), 0o644))
 	if p := spikeScrubProblems(dir); len(p) != 0 {
 		t.Errorf("allowed values are reported: %v", p)
+	}
+	// A hash key's 64-hex value is allowed in tmpfs.txt only.
+	dir = t.TempDir()
+	must(t, os.WriteFile(filepath.Join(dir, "env.txt"), []byte(spikeHashKeys[0]+"="+hash+"\n"), 0o644))
+	if len(spikeScrubProblems(dir)) == 0 {
+		t.Errorf("a 64-hex value under %s in env.txt is not reported", spikeHashKeys[0])
 	}
 }
 
@@ -1321,9 +1545,10 @@ var spikeForbidden = map[string]*regexp.Regexp{
 	"${v:off}":         regexp.MustCompile(`\$\{\w+:[0-9]`),
 }
 
-// nginx-docker-runtime TC-S10: spike.sh is POSIX sh, plans by default, and
-// refuses a rootless or remapped Engine with nothing started. Owner WI 1.4.
-// Requirements: CON-7, CON-1, NFR-4.
+// nginx-docker-runtime TC-S10: spike.sh is POSIX sh, plans by default,
+// takes --host-kind, and refuses a rootless or remapped Engine or an unknown
+// host kind with nothing started. Owner WI 1.4. Requirements: CON-7, CON-1,
+// NFR-4.
 func TestDockerSpikeScript(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("spike.sh needs a POSIX sh")
@@ -1398,19 +1623,37 @@ func TestDockerSpikeScript(t *testing.T) {
 		}
 	}
 
-	t.Run("plan", func(t *testing.T) {
-		out := filepath.Join(t.TempDir(), "out")
-		code, text, calls := run(t, "name=seccomp,profile=builtin", "--out", out)
-		if code != 0 || !strings.Contains(text, "plan only") {
-			t.Errorf("exit %d, want 0 and the plan:\n%s", code, text)
-		}
+	noStart := func(t *testing.T, calls []string) {
+		t.Helper()
 		for _, c := range calls {
 			if slices.Contains([]string{"run", "create", "cp", "exec", "rm"}, c) {
-				t.Errorf("the plan called docker %s", c)
+				t.Errorf("docker %s was called", c)
 			}
 		}
-		noReadback(t, out)
-	})
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		kind string
+	}{
+		{"plan", nil, "real-host"},
+		{"plan harness-nested", []string{"--host-kind", "harness-nested"}, "harness-nested"},
+		{"plan real-host", []string{"--host-kind", "real-host"}, "real-host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "out")
+			code, text, calls := run(t, "name=seccomp,profile=builtin", append([]string{"--out", out}, tc.args...)...)
+			if code != 0 || !strings.Contains(text, "plan only") {
+				t.Errorf("exit %d, want 0 and the plan:\n%s", code, text)
+			}
+			if !strings.Contains(text, "Host kind: "+tc.kind+".") {
+				t.Errorf("the plan does not name the host kind %s:\n%s", tc.kind, text)
+			}
+			noStart(t, calls)
+			noReadback(t, out)
+		})
+	}
 	for _, tc := range []struct{ opt, word string }{{"name=seccomp,profile=builtin name=rootless", "rootless"}, {"name=seccomp,profile=builtin name=userns", "userns-remap"}} {
 		t.Run(tc.word, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "out")
@@ -1426,6 +1669,73 @@ func TestDockerSpikeScript(t *testing.T) {
 			noReadback(t, out)
 		})
 	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"host-kind laptop", []string{"--host-kind", "laptop"}},
+		{"host-kind without a value", []string{"--host-kind"}},
+		{"host-kind empty", []string{"--host-kind", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "out")
+			code, text, calls := run(t, "name=seccomp,profile=builtin", append([]string{"--yes", "--out", out}, tc.args...)...)
+			if code != 2 || !strings.Contains(text, "--host-kind real-host|harness-nested") {
+				t.Errorf("exit %d, want 2 and the usage naming --host-kind real-host|harness-nested:\n%s", code, text)
+			}
+			noStart(t, calls)
+			noReadback(t, out)
+		})
+	}
+
+	t.Run("static", func(t *testing.T) {
+		text := string(b)
+		var images []string
+		for _, line := range strings.Split(text, "\n") {
+			if strings.HasPrefix(line, "IMAGE=") {
+				images = append(images, line)
+			}
+		}
+		if !slices.Equal(images, []string{"IMAGE=nginx:1.30.8"}) {
+			t.Errorf("spike.sh's IMAGE= lines are %q, want exactly IMAGE=nginx:1.30.8", images)
+		}
+		if !regexp.MustCompile(`printf '# host-kind: %s\\n`).MatchString(text) || !strings.Contains(text, `"$kind"`) {
+			t.Error("spike.sh's provenance header does not print host-kind from the flag's value")
+		}
+		for _, want := range []string{"--neg-pdeathsig", "confine-pdeathsig.txt"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("spike.sh does not contain %s", want)
+			}
+		}
+		for _, gone := range []string{"--diag-no-pdeathsig", "confine-no-pdeathsig"} {
+			if strings.Contains(text, gone) {
+				t.Errorf("spike.sh still contains the first run's %s", gone)
+			}
+		}
+	})
+
+	// nginx-docker-runtime TC-S12 step 2: run.sh spike runs spike.sh as
+	// harness-nested into /harness/out/spike.
+	t.Run("run.sh spike", func(t *testing.T) {
+		rb, err := os.ReadFile(filepath.Join(spikeModuleRoot(t), "test", "harness", "run.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cmds []string
+		for _, line := range strings.Split(string(rb), "\n") {
+			if strings.Contains(line, "spike.sh") && strings.Contains(line, "docker exec") && !strings.Contains(line, "chown") {
+				cmds = append(cmds, line)
+			}
+		}
+		if len(cmds) != 1 {
+			t.Fatalf("run.sh has %d docker exec lines running spike.sh, want 1: %q", len(cmds), cmds)
+		}
+		for _, want := range []string{"--yes", "--host-kind harness-nested", "--out /harness/out/spike"} {
+			if !strings.Contains(cmds[0], want) {
+				t.Errorf("run.sh's spike command lacks %s: %s", want, cmds[0])
+			}
+		}
+	})
 }
 
 func spikeFirstWords(log string) []string {
@@ -1529,6 +1839,178 @@ func TestDockerSpikeProbeBuilds(t *testing.T) {
 	if got := spikeProbeSubcommands(f); !slices.Equal(got, want) {
 		t.Errorf("the probe's subcommands are %v, want exactly %v", got, want)
 	}
+	if !bytes.Contains(b, []byte("probe confine --pid P --apparmor PROFILE --sleep PATH [--neg-pdeathsig]")) {
+		t.Error("the probe's usage comment does not name confine's [--neg-pdeathsig]")
+	}
+	for _, p := range spikeProbeForkProblems(b) {
+		t.Error(p)
+	}
+	// Negative controls: the falsified attribute on the default fork, and a
+	// negative-control fork reachable outside the flag's branch.
+	onDefault := strings.Replace(string(b), "\t\tFiles: []uintptr{0, 1, 2},\n\t})\n}\n\n// forkNegPdeathsig", "\t\tFiles: []uintptr{0, 1, 2},\n\t\tSys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},\n\t})\n}\n\n// forkNegPdeathsig", 1)
+	if onDefault == string(b) {
+		t.Fatal("the planted Pdeathsig on runNginxChild did not apply")
+	}
+	if p := strings.Join(spikeProbeForkProblems([]byte(onDefault)), "\n"); !strings.Contains(p, "runNginxChild") {
+		t.Errorf("a Pdeathsig on the default fork is not reported: %s", p)
+	}
+	unguarded := string(b) + "\nfunc plantedFork() { _, _ = forkNegPdeathsig(\"/x\", nil) }\n"
+	if p := strings.Join(spikeProbeForkProblems([]byte(unguarded)), "\n"); !strings.Contains(p, "outside the --neg-pdeathsig branch") {
+		t.Errorf("an unguarded use of the negative-control fork is not reported: %s", p)
+	}
+}
+
+// spikeProbeForkProblems checks confine's flags and the probe's forks
+// (TC-S11): the flags are exactly pid, apparmor, sleep and neg-pdeathsig;
+// the default fork, runNginxChild, has no Sys; exactly one function, named
+// for the negative control, has a ForkExec with Sys, and that Sys is
+// &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}; and it is used only in
+// the branch on the flag's variable that writes neg=pdeathsig.
+func spikeProbeForkProblems(src []byte) []string {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", src, 0)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	var p []string
+	expr := func(e ast.Node) string {
+		var buf bytes.Buffer
+		if err := printer.Fprint(&buf, fset, e); err != nil {
+			return err.Error()
+		}
+		return buf.String()
+	}
+	funcs := map[string]*ast.FuncDecl{}
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			funcs[fd.Name.Name] = fd
+		}
+	}
+
+	// confine's flags, and the variable of neg-pdeathsig.
+	negVar := ""
+	if cc := funcs["cmdConfine"]; cc == nil {
+		p = append(p, "main.go has no cmdConfine")
+	} else {
+		var flags []string
+		ast.Inspect(cc, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Rhs) != 1 {
+				return true
+			}
+			call, ok := as.Rhs[0].(*ast.CallExpr)
+			if !ok || len(call.Args) == 0 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "String" && sel.Sel.Name != "Int" && sel.Sel.Name != "Bool") {
+				return true
+			}
+			if x, ok := sel.X.(*ast.Ident); !ok || x.Name != "fs" {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok {
+				return true
+			}
+			name, _ := strconv.Unquote(lit.Value)
+			flags = append(flags, name)
+			if id, ok := as.Lhs[0].(*ast.Ident); ok && name == "neg-pdeathsig" {
+				negVar = id.Name
+			}
+			return true
+		})
+		slices.Sort(flags)
+		if want := []string{"apparmor", "neg-pdeathsig", "pid", "sleep"}; !slices.Equal(flags, want) {
+			p = append(p, fmt.Sprintf("confine's flags are %v, want exactly %v", flags, want))
+		}
+	}
+
+	// The ForkExec calls, by enclosing function, and whether each sets Sys.
+	var withSys []string
+	sysOf := map[string]string{}
+	forks := map[string]bool{}
+	for name, fd := range funcs {
+		for _, call := range spikeCalls(fd, "ForkExec") {
+			forks[name] = true
+			if len(call.Args) != 3 {
+				continue
+			}
+			u, ok := call.Args[2].(*ast.UnaryExpr)
+			if !ok {
+				continue
+			}
+			cl, ok := u.X.(*ast.CompositeLit)
+			if !ok {
+				continue
+			}
+			for _, e := range cl.Elts {
+				if kv, ok := e.(*ast.KeyValueExpr); ok {
+					if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Sys" {
+						withSys = append(withSys, name)
+						sysOf[name] = expr(kv.Value)
+					}
+				}
+			}
+		}
+	}
+	slices.Sort(withSys)
+	if !forks["runNginxChild"] {
+		p = append(p, "main.go has no runNginxChild with a ForkExec call")
+	}
+	if slices.Contains(withSys, "runNginxChild") {
+		p = append(p, fmt.Sprintf("runNginxChild's ForkExec sets Sys %s: the default fork must have no Sys, so no Pdeathsig (A-2)", sysOf["runNginxChild"]))
+	}
+	if len(withSys) != 1 {
+		return append(p, fmt.Sprintf("the functions whose ForkExec sets Sys are %v, want exactly one, the negative control's", withSys))
+	}
+	neg := withSys[0]
+	if !strings.Contains(neg, "Neg") && !strings.Contains(neg, "neg") {
+		p = append(p, fmt.Sprintf("%s sets Sys on its ForkExec but is not named for the negative control", neg))
+	}
+	if want := "&syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}"; sysOf[neg] != want {
+		p = append(p, fmt.Sprintf("%s's Sys is %s, want %s", neg, sysOf[neg], want))
+	}
+
+	// Every use of the negative-control fork is in the if on the flag's
+	// variable whose branch writes neg=pdeathsig.
+	if negVar == "" {
+		return append(p, "confine has no neg-pdeathsig flag variable")
+	}
+	uses := 0
+	var stack []ast.Node
+	ast.Inspect(f, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
+		id, ok := n.(*ast.Ident)
+		if !ok || id.Name != neg || id == funcs[neg].Name {
+			return true
+		}
+		uses++
+		guarded := false
+		for i := len(stack) - 1; i >= 0; i-- {
+			is, ok := stack[i].(*ast.IfStmt)
+			if !ok || expr(is.Cond) != "*"+negVar {
+				continue
+			}
+			for _, c := range spikeCalls(is.Body, "add") {
+				if len(c.Args) == 2 && expr(c.Args[0]) == `"neg"` && expr(c.Args[1]) == `"pdeathsig"` {
+					guarded = true
+				}
+			}
+		}
+		if !guarded {
+			p = append(p, fmt.Sprintf("main.go:%d: %s is used outside the --neg-pdeathsig branch that writes neg=pdeathsig", fset.Position(id.Pos()).Line, neg))
+		}
+		return true
+	})
+	if uses == 0 {
+		p = append(p, fmt.Sprintf("%s is never used", neg))
+	}
+	return p
 }
 
 // ---- TC-124: the probe's dial and goroutine rules ----
@@ -1775,7 +2257,8 @@ func TestSpikeProbeKillMatchesShipped(t *testing.T) {
 
 // nginx-docker-runtime TC-125: The spike probe's D-13 sequences are the ones the shipped shadow
 // child runs
-// Owner WI 5.2. Type: unit. Requirements: CON-6, NFR-4, A-5, A-44, A-45, A-46, A-47 (D-13; the pattern of TC-118).
+// Owner WI 5.2. Type: unit. Requirements: CON-6, NFR-4, A-2, A-5, A-44, A-45, A-46, A-47 (D-13; the pattern of TC-118;
+// Replanning (spike, WI 1.4)).
 func TestSpikeProbeConfineMatchesShipped(t *testing.T) {
 	t.Skip("not implemented: nginx-docker-runtime TC-125 (WI 5.2)")
 
@@ -1783,8 +2266,12 @@ func TestSpikeProbeConfineMatchesShipped(t *testing.T) {
 	//   - The files, parsed with `go/parser` (portable).
 	//   - The functions compared, by name in both: `containerCgroups`, `setExecAppArmor`, `setupProc`,
 	//     `enterCgroups`, `dropSetupProc`, `narrowCredentials`, `shadowFilter`, `installShadowFilter`,
-	//     and the `ForkExec` call of `runNginxChild` (in the probe, the function that forks the
-	//     stand-in and nginx).
+	//     and the `ForkExec` call of `runNginxChild` (in the probe, the default function that forks
+	//     the stand-in and nginx).
+	//   - Excluded from the parity (Replanning (spike, WI 1.4)): the probe's negative-control fork,
+	//     the function selected only under `--neg-pdeathsig` (TC-S11), which exists to carry the
+	//     falsified attribute; and the shipped child's `SIGTERM` guard (A-50, TC-136), since the
+	//     probe has no helper whose death it must outlive.
 	//   - The expected sequences are typed from the architecture's Data Flow 6 step 4 and A-47.
 	// Steps:
 	//   1. For each function except `shadowFilter`, list in source order every call to `unix.*`,
@@ -1813,9 +2300,13 @@ func TestSpikeProbeConfineMatchesShipped(t *testing.T) {
 	//       `SECCOMP_FILTER_FLAG_TSYNC`);
 	//     - `shadowFilter`: the A-47 rules in order, `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64`, the
 	//       x32 bit `0x40000000`, and the mask `0x7E020000`;
-	//     - the `ForkExec` literal: `Dir: "/"`, `Files` of exactly fds 0, 1 and 2, and `Sys` with
-	//       `Pdeathsig: SIGKILL` and no `UseCgroupFD`, `Cloneflags` or `Unshareflags`.
+	//     - the `ForkExec` literal: `Dir: "/"`, `Env: nginxEnv()`, `Files` of exactly fds 0, 1 and 2,
+	//       and no `Sys` field (so no `Pdeathsig`, `UseCgroupFD`, `Cloneflags` or `Unshareflags`).
+	//       WI 1.4 falsified the fork's `Pdeathsig` (A-2): Go's child checks `getppid()` before its
+	//       exec, and a child born in the container's PID namespace reads 0 and kills itself.
 	//   - No D-12 function remains: neither file has `minimalProc` or `shadowCapAllow`.
+	//   - Outside the excluded negative-control function, neither file has a `Pdeathsig` on any
+	//     `ForkExec` call (the helper's `exec.Cmd` for the shadow child is TC-131's).
 	//   - **Negative control.** Each planted copy is reported, naming the function and the call:
 	//     - `narrowCredentials` without `PR_SET_NO_NEW_PRIVS`;
 	//     - `narrowCredentials` with a fixed allowlist `&` in the drop condition (D-12's);
@@ -1824,7 +2315,12 @@ func TestSpikeProbeConfineMatchesShipped(t *testing.T) {
 	//     - `dropSetupProc` with unmount flags `0` instead of `MNT_DETACH`;
 	//     - `enterCgroups` opening `cgroup.procs` by an absolute path instead of `openat` on the
 	//       directory fd;
-	//     - the `ForkExec` literal with `Files` of 0 to 3, and separately with `UseCgroupFD: true`.
+	//     - the `ForkExec` literal with `Files` of 0 to 3, and separately with `UseCgroupFD: true`;
+	//     - the shipped `runNginxChild`'s `ForkExec` literal with
+	//       `Sys: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}` added, and separately the probe's
+	//       default fork with it: each reported, naming `Sys` and `Pdeathsig`;
+	//     - the probe with its negative-control function renamed so that it is the default fork:
+	//       reported as a parity difference (`Sys` present).
 	//   - The probe's doc comment says the sequences must stay identical to `dockershadow_linux.go` and
 	//     `shadowseccomp_linux.go`.
 }

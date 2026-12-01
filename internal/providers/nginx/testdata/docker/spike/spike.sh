@@ -8,7 +8,9 @@
 # link forms (A-7), the exec's host PID and a pidfd kill (A-9), 100
 # locked-thread joins (A-1, A-43), the D-13 confinement of a forked
 # stand-in and of the image's own nginx -t (A-3 to A-5, A-40, A-41, A-44
-# to A-47), the dev/ino identity (A-27) and a tmpfs over an fd (A-28).
+# to A-48), the dev/ino identity (A-27) and a tmpfs over an fd (A-28),
+# then the same confinement with Pdeathsig on the fork as a negative
+# control (confine-pdeathsig.txt).
 # See README.md beside it; dockerspike_test.go recomputes the verdicts.
 #
 # usage: sh spike.sh [--yes] --out DIR [--keep] [--host-kind KIND]
@@ -24,7 +26,8 @@
 # the placeholder hostname, and the container name nginx.
 set -eu
 
-# The official image at the tag WI 6.1 uses too.
+# The official image at the tag WI 5.1's harness run, WI 6.1 and WI 6.2 use.
+# A change of the tag re-runs the spike.
 IMAGE=nginx:1.30.8
 PLACEHOLDER_ID=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 PLACEHOLDER_HOST=0123456789ab
@@ -90,13 +93,15 @@ spike: plan only; nothing runs without --yes. With --yes, as root:
      --unix-socket $SOCK), its host /proc, exec_path, a probe
      pidfd-kill, and ExecInspect after.
   5. join.txt: probe join, 100 joins of mnt, net, uts, ipc and pid.
-  6. confine.txt: probe confine, the D-13 sequence and its stand-in.
+  6. confine.txt: probe confine, the D-13 sequence and its stand-in,
+     forked without Pdeathsig. 6a. confine-pdeathsig.txt: the same with
+     probe confine --neg-pdeathsig, the negative control.
   7. devino.txt: probe devino.
   8. tmpfs.txt: probe tmpfs, and the mountinfo and tree hashes from
      before step 5 to after step 8.
   9. Cleanup: docker rm -f of the container and rm -rf of the work
      directory (both kept with --keep).
-Readbacks are scrubbed, then written to $out.
+Host kind: $kind. Readbacks are scrubbed, then written to $out.
 EOF
 	exit 0
 fi
@@ -389,13 +394,14 @@ emit join.txt "probe join --pid $P --joins 100 --busy 32 --port $port --marker $
 # 6. confine.txt
 "$probe" confine --pid "$P" --apparmor "$aa_profile" --sleep "$exec_path" >"$W/confine.body"
 emit confine.txt "probe confine --pid $P --apparmor $aa_profile --sleep $exec_path" "$W/confine.body"
-# A diagnostic run, not a gated readback: the same sequence with the fork
-# made without Pdeathsig. Go's forked child compares getppid() with its
-# parent's PID before execve when Pdeathsig is set, and inside the
-# container's PID namespace getppid() is 0, so it kills itself; this run
-# shows what the rest of D-13 does once that is removed (see README.md).
-"$probe" confine --pid "$P" --apparmor "$aa_profile" --sleep "$exec_path" --diag-no-pdeathsig >"$W/confine-diag.body"
-emit confine-no-pdeathsig.txt "probe confine --pid $P --apparmor $aa_profile --sleep $exec_path --diag-no-pdeathsig" "$W/confine-diag.body"
+# 6a. confine-pdeathsig.txt: the negative control, which gates nothing. The
+# same sequence on the same container, with both forks given
+# SysProcAttr{Pdeathsig: SIGKILL}, the attribute the first run falsified:
+# Go's forked child compares getppid() with its parent's PID before execve,
+# and in the container's PID namespace getppid() is 0, so it kills itself.
+# The liveness rule must reject this run (see README.md).
+"$probe" confine --pid "$P" --apparmor "$aa_profile" --sleep "$exec_path" --neg-pdeathsig >"$W/confine-neg.body"
+emit confine-pdeathsig.txt "probe confine --pid $P --apparmor $aa_profile --sleep $exec_path --neg-pdeathsig" "$W/confine-neg.body"
 
 # 7. devino.txt
 "$probe" devino --pid "$P" --host-dir "$W/nginx/conf.d" --ctr-dir /etc/nginx/conf.d >"$W/devino.body"

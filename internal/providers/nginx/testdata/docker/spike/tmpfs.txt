@@ -3,14 +3,14 @@
 # engine: 29.2.1
 # runc: 1.3.4
 # image-digest: nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
-# date: 2026-11-29
-# command: probe tmpfs --pid 9918 --dir /etc/nginx/conf.d --marker be14909a84bddd2f72bbfeac2fad5ed4; sha256sum of docker exec nginx cat /proc/1/mountinfo, of host /proc/9918/mountinfo and of the /srv/nginx/nginx/conf.d tree
+# date: 2026-12-01
+# command: probe tmpfs --pid 397831 --dir /etc/nginx/conf.d --marker adb0a092f7223f3ad22803b6f5090b61; sha256sum of docker exec nginx cat /proc/1/mountinfo, of host /proc/397831/mountinfo and of the /srv/nginx/nginx/conf.d tree
 fstatfs_magic=0x1021994
 marker=ok
 entries=default.conf,extra,nexus-spike-marker.conf
-ctr_mountinfo_before=cacbf0cfbe84d393518a77f57bf4c17a4a1bbb5f06b132f7b9065609e4ea7faa
-ctr_mountinfo_after=cacbf0cfbe84d393518a77f57bf4c17a4a1bbb5f06b132f7b9065609e4ea7faa
-host_mountinfo_before=c7d631c19a3a98c29b819eef9e10daf164aba001547360eb8206e8f4aee3d61e
-host_mountinfo_after=c7d631c19a3a98c29b819eef9e10daf164aba001547360eb8206e8f4aee3d61e
-tree_before=7113b4044d9388c6f22b96ee9d5e14973454983387b4f4422163263f1547f2b4
-tree_after=7113b4044d9388c6f22b96ee9d5e14973454983387b4f4422163263f1547f2b4
+ctr_mountinfo_before=d962a356b4f7ff7042e01ff155d2c1599228b62c22f7156bdd949b15a2a01652
+ctr_mountinfo_after=d962a356b4f7ff7042e01ff155d2c1599228b62c22f7156bdd949b15a2a01652
+host_mountinfo_before=fc0f31152144416379892e9b6fc5658da22c0f004591bc03f7ff9d9c96d395aa
+host_mountinfo_after=fc0f31152144416379892e9b6fc5658da22c0f004591bc03f7ff9d9c96d395aa
+tree_before=44fcbfc6a6da7caf76193452850b293ca9f10d6f70124de7428989e2d9c6d93a
+tree_after=44fcbfc6a6da7caf76193452850b293ca9f10d6f70124de7428989e2d9c6d93a

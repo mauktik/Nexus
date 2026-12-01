@@ -8,7 +8,7 @@
 //
 //	probe hostdial --port N
 //	probe join --pid P --joins 100 --busy 32 --port N --marker M
-//	probe confine --pid P --apparmor PROFILE --sleep PATH [--diag-no-pdeathsig]
+//	probe confine --pid P --apparmor PROFILE --sleep PATH [--neg-pdeathsig]
 //	probe devino --pid P --host-dir DIR --ctr-dir DIR
 //	probe tmpfs --pid P --dir DIR --marker M
 //	probe pidfd-kill --pid X --ns pid:[N] --exe PATH --cmdline 'sleep 30'
@@ -23,7 +23,9 @@
 //     installShadowFilter are shadowseccomp_linux.go's (WI 5.2; TC-125).
 //
 // The /tmp block node of confine and its sacrificial filter goroutine are
-// spike-only, with no shipped counterpart.
+// spike-only, with no shipped counterpart. So is forkNegPdeathsig, the
+// negative control's fork under --neg-pdeathsig, which carries the
+// attribute the first run falsified and is excluded from TC-125's parity.
 //
 // Every reachability check dials synchronously on the goroutine that holds
 // the joined thread (review F17): a socket belongs to the network namespace
@@ -838,27 +840,33 @@ func installShadowFilter() error {
 func nginxEnv() []string { return []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"} }
 
 // runNginxChild forks path from the calling (locked) thread with
-// syscall.ForkExec, with the shipped attributes: Files 0, 1 and 2,
-// Pdeathsig SIGKILL, Dir "/". The spike waits for it separately
-// (waitChild), so that the stand-in can be read while it lives.
+// syscall.ForkExec, with the shipped attributes: Files 0, 1 and 2, Dir "/",
+// Env nginxEnv() and no Sys, so no Pdeathsig (Data Flow 6 step 4.11;
+// Replanning (spike, WI 1.4)). With Pdeathsig set, Go's forked child
+// compares getppid() with its parent's PID before execve; a child born in
+// the container's PID namespace reads 0 and kills itself. The spike waits
+// for it separately (waitChild), so that the stand-in can be read while it
+// lives.
 func runNginxChild(path string, argv []string) (int, error) {
 	return syscall.ForkExec(path, argv, &syscall.ProcAttr{
 		Dir:   "/",
 		Env:   nginxEnv(),
 		Files: []uintptr{0, 1, 2},
-		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
 	})
 }
 
-// forkNoPdeathsig is runNginxChild without Pdeathsig. It is not a shipped
-// sequence: only confine --diag-no-pdeathsig uses it, for the diagnostic
-// readback of the README (Go's child kills itself before execve when
-// Pdeathsig is set and its parent is outside its PID namespace).
-func forkNoPdeathsig(path string, argv []string) (int, error) {
+// forkNegPdeathsig is runNginxChild with the attribute WI 1.4's first run
+// falsified, SysProcAttr{Pdeathsig: SIGKILL}. It is not a shipped sequence
+// and not part of TC-125's parity: only confine --neg-pdeathsig uses it, for
+// the negative control confine-pdeathsig.txt, which shows on a real Engine
+// that the liveness rule rejects a child that killed itself before its
+// execve.
+func forkNegPdeathsig(path string, argv []string) (int, error) {
 	return syscall.ForkExec(path, argv, &syscall.ProcAttr{
 		Dir:   "/",
 		Env:   nginxEnv(),
 		Files: []uintptr{0, 1, 2},
+		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
 	})
 }
 
@@ -932,6 +940,25 @@ func statusField(pid int, field string) (string, error) {
 		return "", err
 	}
 	return "", fmt.Errorf("no %s: line in /proc/%d/status", field, pid)
+}
+
+// statField returns field n (1-based, n >= 3) of /proc/<pid>/stat. The
+// command name, field 2, is parenthesized and may hold spaces, so the
+// fields are counted from its closing parenthesis.
+func statField(pid, n int) (string, error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "", err
+	}
+	i := bytes.LastIndexByte(b, ')')
+	if i < 0 {
+		return "", fmt.Errorf("/proc/%d/stat has no command name", pid)
+	}
+	f := strings.Fields(string(b[i+1:]))
+	if n < 3 || n-3 >= len(f) {
+		return "", fmt.Errorf("/proc/%d/stat has no field %d", pid, n)
+	}
+	return f[n-3], nil
 }
 
 func lastField(s string) string {
@@ -1201,7 +1228,7 @@ func cmdConfine(args []string) error {
 	pid := fs.Int("pid", 0, "the container master's host PID")
 	apparmor := fs.String("apparmor", "", "the container's AppArmorProfile")
 	sleep := fs.String("sleep", "", "the canonical in-container path of sleep")
-	diag := fs.Bool("diag-no-pdeathsig", false, "fork without Pdeathsig (diagnostic readback only)")
+	neg := fs.Bool("neg-pdeathsig", false, "fork with Pdeathsig SIGKILL (the negative control confine-pdeathsig.txt only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1209,6 +1236,12 @@ func cmdConfine(args []string) error {
 		return errors.New("--pid and --sleep are required")
 	}
 	out := &kv{}
+	fork := runNginxChild
+	if *neg {
+		// The negative control's marker is its first body line.
+		out.add("neg", "pdeathsig")
+		fork = forkNegPdeathsig
+	}
 	// The helper's part (Data Flow 6 step 2.2).
 	ns, err := openNS(*pid)
 	if err != nil {
@@ -1257,11 +1290,6 @@ func cmdConfine(args []string) error {
 		return err
 	}
 
-	fork := runNginxChild
-	if *diag {
-		fork = forkNoPdeathsig
-		out.add("diag", "no-pdeathsig")
-	}
 	stand := make(chan int)
 	readDone := make(chan struct{})
 	done := make(chan struct{})
@@ -1304,6 +1332,14 @@ func readStandIn(out *kv, sp int, nsPID string) {
 		exe = errName(err)
 	}
 	out.add("stand_exe", exe)
+	// A-48: the fork keeps the caller's process group, whatever the PID
+	// namespace; both numbers are the host namespace's.
+	out.add("probe_pgrp", strconv.Itoa(syscall.Getpgrp()))
+	pgrp, err := statField(sp, 5)
+	if err != nil {
+		pgrp = errName(err)
+	}
+	out.add("stand_pgrp", pgrp)
 	nspid, err := statusField(sp, "NSpid")
 	if err != nil {
 		nspid = errName(err)
