@@ -1,0 +1,8 @@
+{
+  "ServerVersion": "29.2.1",
+  "SecurityOptions": [
+    "name=apparmor",
+    "name=seccomp,profile=builtin",
+    "name=cgroupns"
+  ]
+}

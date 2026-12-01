@@ -1,0 +1,67 @@
+{
+  "create": {
+    "status": 201,
+    "request": {
+      "User": "0",
+      "WorkingDir": "/",
+      "AttachStdin": false,
+      "AttachStdout": true,
+      "AttachStderr": true,
+      "Tty": false,
+      "Env": [
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "LC_ALL=C",
+        "HOSTNAME",
+        "TERM",
+        "NGINX_VERSION",
+        "NJS_VERSION",
+        "NJS_RELEASE",
+        "ACME_VERSION",
+        "PKG_RELEASE",
+        "DYNPKG_RELEASE"
+      ],
+      "Cmd": [
+        "/usr/bin/env"
+      ]
+    },
+    "body": {
+      "Id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    }
+  },
+  "start": {
+    "status": 200,
+    "request": {
+      "Detach": false,
+      "Tty": false
+    },
+    "contentType": "application/vnd.docker.raw-stream",
+    "frames": [
+      {
+        "stream": 1,
+        "text": "PATH=/usr/sbin:/usr/bin:/sbin:/bin\nLC_ALL=C\nHOME=/root\n"
+      }
+    ]
+  },
+  "inspect": {
+    "status": 200,
+    "body": {
+      "ID": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "Running": false,
+      "ExitCode": 0,
+      "ProcessConfig": {
+        "tty": false,
+        "entrypoint": "/usr/bin/env",
+        "arguments": [],
+        "privileged": false,
+        "user": "0"
+      },
+      "OpenStdin": false,
+      "OpenStderr": true,
+      "OpenStdout": true,
+      "CanRemove": false,
+      "ContainerID": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "DetachKeys": "",
+      "Pid": 393463
+    }
+  }
+}
