@@ -138,9 +138,9 @@ func TestNginxDockerDocsPart1(t *testing.T) {
 		"/srv/nginx", "/etc/nginx", "/srv/nginx/conf.d", "/etc/nginx/conf.d",
 		"stop grace", "StopTimeout", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "initSystem: docker",
 		"nginx-not-running", "rootless", "userns-remap", "not supported", "nexus container")
-	// While Phase 4 and Phase 5 are open, reload, changes and whatIf are
-	// "not yet supported" in docker mode; TC-72 and TC-86 retire this.
-	for _, w := range []string{"reload", "enable", "whatIf"} {
+	// While Phase 5 is open, whatIf is "not yet supported" in docker mode;
+	// TC-86 retires this. TC-72 retired reload and enabled-site changes.
+	for _, w := range []string{"whatIf"} {
 		found := false
 		for _, l := range strings.Split(sec, "\n") {
 			found = found || strings.Contains(l, "not yet supported") && strings.Contains(l, w)
@@ -349,15 +349,25 @@ func TestNginxSpecMentionsDocker(t *testing.T) {
 }
 
 // nginx-docker-runtime TC-72: docs/nginx.md documents docker reload and outcome-unknown
-// Owner WI 4.3. Type: unit. Requirements: FR-16.
+// Owner WI 4.3. Type: unit. Requirements: FR-16, FR-9 (as amended) (D-15, A-31, A-56).
 func TestNginxDockerDocsPart2(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-72 (WI 4.3)")
-
 	doc := readDoc(t, "docs/nginx.md")
+	// D-15: a SIGHUP by pidfd from the host to the identified master, after
+	// the identity re-check; no Engine call and no restart; the master is
+	// identified in the container's PID namespace. A-56: unlike docker kill
+	// -s HUP, unless-stopped stays in force. A-31: Linux 5.3 (pidfd_open).
 	requireAll(t, `docs/nginx.md "Reload verification"`, section(doc, "Reload verification"),
-		"SIGHUP", "not a restart", "PID namespace", "initExitCode")
+		"SIGHUP", "pidfd", "still that process", "not through the Docker Engine", "not a restart",
+		"container's PID namespace", "initExitCode", "docker kill -s HUP", "unless-stopped", "Linux 5.3",
+		"pidfd_open", "paused container is not reloaded")
 	requireAll(t, `docs/nginx.md "What outcome-unknown means"`, section(doc, "outcome-unknown` means"),
 		"runtime: docker", "restarted", "replaced")
+	// The option-(a) warning of A-53 was not chosen (D-15).
+	for _, w := range []string{"will not restart", "until the next start"} {
+		if strings.Contains(oneLine(doc), w) {
+			t.Errorf("docs/nginx.md says %q: a docker reload leaves the restart policy in force (A-56)", w)
+		}
+	}
 	requireAll(t, "docs/api.md", readDoc(t, "docs/api.md"),
 		"with runtime: docker a SIGHUP to the container's main process")
 	sec := section(doc, "Running nginx in Docker")

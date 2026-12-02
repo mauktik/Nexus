@@ -200,7 +200,7 @@ type ReloadObservation struct {
 	MasterPID    int    `json:"masterPid"`
 	OldWorkers   []int  `json:"oldWorkers"`
 	NewWorkers   []int  `json:"newWorkers"`
-	InitExitCode int    `json:"initExitCode"` // The init system's reload exit status
+	InitExitCode int    `json:"initExitCode"` // The init system's reload exit status; 0 for a docker SIGHUP
 	Verdict      string `json:"verdict"`      // confirmed, rejected, unconfirmed or master-gone
 }
 
@@ -387,9 +387,13 @@ var (
 		ID: Name + ".actions.reload", Provider: Name, Kind: def.KindProviderAction, Action: "reload",
 		Summary: "Reload nginx",
 		Description: "Applies the current configuration without dropping connections, through the init system's " +
-			"reload, after a passing nginx -t. Side effects: nginx re-reads its configuration and replaces its " +
-			"worker processes. Never starts nginx: a stopped nginx is refused with nginx-not-running " +
-			"before any operation exists. An invalid configuration fails nginx-config-invalid with nothing changed." +
+			"reload, or with runtime: docker a SIGHUP to the container's main process, after a passing nginx -t. " +
+			"With runtime: docker the SIGHUP is sent by pidfd from the host, only after checking that the process " +
+			"is still the nginx master identified; it is not a restart and makes no Docker Engine call, so the " +
+			"container's restart policy stays in force, and it needs Linux 5.3 or later. Side effects: nginx " +
+			"re-reads its configuration and replaces its worker processes. Never starts nginx: a stopped nginx, or " +
+			"a paused container, is refused with nginx-not-running before any operation exists. An invalid " +
+			"configuration fails nginx-config-invalid with nothing changed." +
 			reloadVerified + " The result holds the reload observation." + detached + testOutputUntrusted,
 		Scope: def.Scope{Name: WriteScope}, Risk: def.RiskMutating, Mode: def.ModeLongRunning,
 		Untrusted: true,

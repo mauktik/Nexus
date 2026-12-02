@@ -33,6 +33,9 @@ potentially root-equivalent.
   user-namespace remapping, and an existing container named by
   `container.name` that bind-mounts the include directory, with nginx as
   its main process. See [Running nginx in Docker](#running-nginx-in-docker).
+- (docker) Linux 5.3 or later, for `pidfd_open`: a reload, and an enable,
+  disable or write that reloads, sends nginx's `SIGHUP` only by pidfd. See
+  [Reload with `runtime: docker`](#reload-with-runtime-docker).
 - (both) The include directory, a real directory and not a symlink to one, owned
   by root and not writable by its group or by others. Whoever can change it
   can swap what the root helper checked for something else, so a directory
@@ -218,8 +221,10 @@ the default timeouts, one is stopped after at most 240 s.
   with nginx running.
 - **Reload** never starts nginx: a stopped nginx is refused with
   `nginx-not-running` before any operation exists. It runs `nginx -t`, then
-  the init system's reload, then [verifies](#reload-verification) that
-  nginx applied it.
+  the init system's reload (with `runtime: docker`, a `SIGHUP` to the
+  container's nginx master; see
+  [Reload with `runtime: docker`](#reload-with-runtime-docker)), then
+  [verifies](#reload-verification) that nginx applied it.
 
 An invalid configuration fails `nginx-config-invalid` with nothing changed,
 and `testOutput` holds `nginx -t`'s output.
@@ -420,6 +425,61 @@ binary while the old master handles the reload. A directive only one of
 the two versions knows can then pass the test and fail the reload, which
 verification reports. Restart nginx after an upgrade.
 
+### Reload with `runtime: docker`
+
+With `runtime: docker` a reload is a `SIGHUP` that the helper, running as
+root on the host, sends to the nginx master it identified, by pidfd
+(`pidfd_open` and `pidfd_send_signal`), after checking that it is still
+that process. The signal is sent from the host, not through the Docker
+Engine: there is no `docker kill` and no exec. It is not a restart: the
+container keeps its start time and restart count, and nginx keeps its open
+connections, as with the init system's reload.
+
+The master is identified as above, with three differences. The main PID is
+the container's main process (`State.Pid`). The exe link is compared with
+`container.nginx`. The PID namespace is the container's PID namespace, read
+from `/proc/<pid>/ns/pid` of that main process and pinned for the whole
+operation, not PID 1's. A master whose real uid is not root is refused:
+rootless Docker and user-namespace remapping are not supported. Then:
+
+1. **The container is checked.** One inspect, just before the signal, must
+   find the container running, not paused, with its main process still the
+   identified master. A paused container is not reloaded: a frozen process
+   would hold the `SIGHUP` until it is unpaused. A container that is
+   restarting, stopped, removed or replaced is not reloaded either.
+2. **The master is checked through the pidfd.** Once the pidfd is open, the
+   process must still be the master identified: the same PID and start
+   time, exe, title, uid and PID namespace. The pidfd names that one
+   process, so a reused PID cannot receive the signal.
+3. **The `SIGHUP` is sent** through the pidfd.
+
+The reload is then [verified](#reload-verification) from `/proc` as on the
+host, with the same verdicts. `initExitCode` is 0 for a delivered `HUP`:
+the kernel accepted the signal. Either the kernel accepted it or nothing was
+sent; a docker reload is never "possibly delivered". When nothing was sent
+(the master exited, it is no longer the process identified, the container
+is paused, restarting, stopped or replaced, the kernel has no pidfd
+support, or a security module refused the signal), the reload fails
+`dependency-unavailable` with "could not run; nothing was reloaded", and
+an enable, disable or write is rolled back as for any reload that could not
+run. A container replaced before the signal is the exception: nothing was
+reloaded, but the new container runs the configuration it started with, so
+the operation ends `outcome-unknown`.
+
+**The restart policy stays in force.** `docker kill -s HUP` goes through
+the Engine, which records it as a manual stop, so under
+`--restart unless-stopped` Docker would no longer restart nginx after it
+exits. A reload by pidfd is invisible to the Engine and nginx handles the
+`SIGHUP` without exiting, so `--restart unless-stopped` (or `always`, or
+`on-failure`) still restarts nginx after a crash, an OOM kill or a reboot,
+as it would with no reload.
+
+**Linux 5.3 or later.** `pidfd_open` arrived in Linux 5.3. On an older
+kernel every docker-mode reload sends nothing and fails
+`dependency-unavailable`, and an enable, disable or write that would reload
+is rolled back. There is no fallback to `kill(2)`, which could reach a
+process that reused the master's PID.
+
 ### What `outcome-unknown` means
 
 `outcome-unknown` is an operation-level problem: the operation acted, but
@@ -437,6 +497,15 @@ nor a definite failure, and it does not retry. For nginx it arises when:
 - a rollback could not be proven: restoring the file failed, `nginx -t`
   failed or could not run on the restored configuration, or the reload
   that followed failed too;
+- with `runtime: docker`, the container was restarted or replaced
+  mid-operation: a container replaced (a new ID, for example by
+  `nexus container update`) while a start, stop or restart waited for its
+  state, or before a reload's `SIGHUP`; or a container restarted while an
+  enable, disable or write verified its reload, so that the rollback's
+  reload could not be sent (within one operation Nexus acts only on the
+  container, and the start of it, that it first identified). A container
+  restarted before anything was changed is refused with
+  `dependency-unavailable` instead;
 - the helper stopped without reporting a result, for example because the
   host rebooted mid-operation.
 
@@ -468,13 +537,13 @@ Nexus never creates, removes, pulls or recreates the container; you run it
 What works in docker mode today:
 
 - Status, the site reads, `nexus nginxconfig test`, start, stop and restart.
-- Reload is not yet supported with runtime: docker: `nexus nginx reload` of a running container fails `dependency-unavailable`, and nothing is changed.
-- Changes are not yet supported: `nexus nginxsite start` and `stop` (enable and disable) fail `dependency-unavailable` with nothing renamed, unless the site is already in that state (`changed: false`).
-- Writes to an enabled site (`add` and `update`) are not yet supported, as they need a reload: they fail `dependency-unavailable` and nothing is written.
+- Reload: a `SIGHUP` that nexusd sends by pidfd to the container's nginx master, then verified; see [Reload with `runtime: docker`](#reload-with-runtime-docker).
+- Enable and disable (`nexus nginxsite start` and `stop`), and writes to an enabled site (`add` and `update`): tested with `nginx -t` inside the running container, reloaded and verified, and rolled back on a failed test or reload, as on the host.
 - `whatIf` and writes to a disabled site are not yet supported, as they need the shadow test: they fail `dependency-unavailable` and nothing is written.
 
-These refusals say "not yet supported with runtime: docker; nothing was
-changed". The name, `ifMatch` and managed-site checks still run first.
+That refusal says "the shadow test is not yet supported with runtime:
+docker; nothing was changed". The name, `ifMatch` and managed-site checks
+still run first.
 
 ### Docker settings
 
