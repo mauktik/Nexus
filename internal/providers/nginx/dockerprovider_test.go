@@ -257,7 +257,7 @@ func TestDockerPreflightEachItemFails(t *testing.T) {
 	}
 	rows := []row{
 		{name: "1 socket absent", change: func(t *testing.T, r *dockerRig) ([]string, func()) {
-			s := filepath.Join(t.TempDir(), "absent.sock")
+			s := absentSocket(t)
 			r.setSocket(s)
 			return []string{s}, func() { r.setSocket(r.f.socket) }
 		}},
@@ -783,7 +783,7 @@ func TestDockerContainerNameForms(t *testing.T) {
 func TestDockerStatusUnavailable(t *testing.T) {
 	t.Run("absent socket", func(t *testing.T) {
 		r := newDockerRig(t, nil, nil)
-		s := filepath.Join(t.TempDir(), "absent.sock")
+		s := absentSocket(t)
 		r.setSocket(s)
 		_, err := r.p.status(context.Background(), spec.StatusInput{})
 		wantProblem(t, "status", err, problem.DependencyUnavailable, s)
@@ -794,7 +794,7 @@ func TestDockerStatusUnavailable(t *testing.T) {
 		r.setSocket(cc.socket)
 		r.f.removeContainer()
 		_, err := r.p.status(context.Background(), spec.StatusInput{})
-		wantProblem(t, "status", err, problem.DependencyUnavailable, "container nginx")
+		wantProblem(t, "status", err, problem.DependencyUnavailable, "container nginx does not exist on the Docker Engine at")
 		deadline := time.Now().Add(2 * time.Second)
 		for cc.open.Load() != 0 && time.Now().Before(deadline) {
 			time.Sleep(10 * time.Millisecond)

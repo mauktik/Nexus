@@ -297,6 +297,10 @@ type recSignal struct {
 	line      *timeline
 	beforeHUP func(n int)
 	calls     atomic.Int64
+	// refuse, when set, is the kernel's refusal of the send: signal returns
+	// it before the identity re-check, as pidfd_open or pidfd_send_signal
+	// would (ENOSYS, EPERM, EACCES).
+	refuse error
 }
 
 func (s *recSignal) signal(pid int, sig syscall.Signal, same func() error) error {
@@ -305,6 +309,10 @@ func (s *recSignal) signal(pid int, sig syscall.Signal, same func() error) error
 	}
 	n := int(s.calls.Add(1))
 	i := s.line.add(event{kind: "signal", name: sig.String(), pid: pid, sent: time.Now()})
+	if s.refuse != nil {
+		s.line.set(i, func(e *event) { e.err, e.answered = s.refuse, time.Now() })
+		return s.refuse
+	}
 	err := same()
 	var hup error
 	if err == nil {
@@ -521,6 +529,12 @@ func newReloadRig(t *testing.T, plan ...string) *reloadRig {
 	h := newHelperRig(t)
 	setIncludeDirUID(t, uint32(os.Getuid()))
 	setManagedUID(t, uint32(os.Getuid()))
+	// A write chowns the file it makes to managedUID:managedGID, and a
+	// non-root user may only chown to a group it is in: root's group 0 is
+	// EPERM for it (the CR-1 non-root gate found it).
+	oldGID := managedGID
+	managedGID = uint32(os.Getgid())
+	t.Cleanup(func() { managedGID = oldGID })
 	h.f.start()
 	_, pid, _ := fakeState(h.f)
 	line := &timeline{}

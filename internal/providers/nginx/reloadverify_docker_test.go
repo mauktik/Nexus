@@ -192,7 +192,25 @@ func newConnProxy(t *testing.T, upstream, path string) *connProxy {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	t.Cleanup(func() { _ = ln.Close(); wg.Wait() })
+	var live []net.Conn // every connection of the proxy, closed if one outlives the test
+	t.Cleanup(func() {
+		_ = ln.Close()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			// A client left a connection open (CR-19): fail the test now,
+			// not at the test binary's timeout, and unblock the copiers.
+			p.mu.Lock()
+			for _, c := range live {
+				_ = c.Close()
+			}
+			p.mu.Unlock()
+			<-done
+			t.Error("the proxy's connection outlived the test by 5s: the code under test leaked it")
+		}
+	})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -210,6 +228,7 @@ func newConnProxy(t *testing.T, upstream, path string) *connProxy {
 			id := p.next
 			p.next++
 			p.conns[id] = &proxied{}
+			live = append(live, c, up)
 			p.mu.Unlock()
 			wg.Add(2)
 			go func() {

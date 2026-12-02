@@ -859,6 +859,33 @@ run_nginx_root() {
 		parity_status=$rc
 	fi
 }
+# The nginx package's T0-linux cases as the unprivileged parity user
+# (nginx-docker-runtime CR-1): the Linux-only cases that need no root, which
+# the macOS `make check` skips and the root run above does not name. The
+# names are nginxLinuxCases of test/integration/platform_test.go, the one
+# list TestNginxLinuxCasesComplete keeps whole and TestParitySuitesRanAsRoot
+# checks nginx-linux.log against: each must PASS, none may skip.
+run_nginx_linux() {
+	local cases rc
+	cases=$(sed -n '/^var nginxLinuxCases = \[\]string{/,/^}/p' test/integration/platform_test.go |
+		grep -v '^[[:space:]]*//' | grep -o '"Test[A-Za-z0-9_]*"' | tr -d '"' | paste -sd'|' -)
+	[ -n "$cases" ] || die "nginxLinuxCases of test/integration/platform_test.go lists no case"
+	say "nginx T0-linux cases as nexusparity -> nginx-linux.log"
+	set +e
+	docker exec -w /harness/parity/nginx "$container" setpriv --reuid=nexusparity --regid=nexusparity \
+		--clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		HOME=/harness-tmp/nexusparity TMPDIR=/harness-tmp/nexusparity NEXUS_TEST_SUPERVISOR=/usr/local/bin/nexusd \
+		NEXUS_TEST_FAKENGINX=/harness/parity/nginx/fakenginx \
+		/harness/parity/nginx/nginx.test -test.v -test.count=1 -test.timeout=20m -test.run "^($cases)\$" \
+		>"$LOGS/nginx-linux.log" 2>&1
+	rc=$?
+	set -e
+	say "nginx T0-linux cases exited $rc: $(grep -c -- '^--- PASS' "$LOGS/nginx-linux.log") PASS, $(grep -c -- '^--- SKIP' "$LOGS/nginx-linux.log") SKIP, $(grep -c -- '--- FAIL' "$LOGS/nginx-linux.log") FAIL"
+	if [ $rc -ne 0 ]; then
+		tail -n 40 "$LOGS/nginx-linux.log" >&2
+		parity_status=$rc
+	fi
+}
 if [ "$PARITY" = 1 ]; then
 	say "copying the parity suites in"
 	docker exec "$container" mkdir -p /harness/parity/detach /harness/parity/ops /harness/logs
@@ -871,12 +898,17 @@ if [ "$PARITY" = 1 ]; then
 		docker cp "$f" "$container:/harness/parity/ops/${f##*/}"
 	done
 	# The nginx package's T0-root cases: the test binary, fakenginx, the
-	# package's testdata, and nsjoin_linux.go, which TC-118 parses.
+	# package's testdata, and the sources its TC-118, TC-131 and shadow-selection
+	# checks parse.
 	docker exec "$container" mkdir -p /harness/parity/nginx
 	docker cp "$OUT/nginx.test" "$container:/harness/parity/nginx/nginx.test"
 	docker cp "$OUT/fakenginx" "$container:/harness/parity/nginx/fakenginx"
 	docker cp internal/providers/nginx/testdata "$container:/harness/parity/nginx/testdata"
-	docker cp internal/providers/nginx/nsjoin_linux.go "$container:/harness/parity/nginx/nsjoin_linux.go"
+	# The source halves of TC-118, TC-131 and TestDockerShadowSelection read
+	# these from the working directory (CR-5).
+	for f in nsjoin_linux.go shadow_linux.go dockershadow_linux.go helper.go; do
+		docker cp "internal/providers/nginx/$f" "$container:/harness/parity/nginx/$f"
+	done
 	# The svcctl fake's -trimpath source path is relative: it resolves from
 	# the working directory, as it does from /harness for integration.test.
 	docker exec "$container" ln -s /harness/src/github.com /harness/parity/nginx/github.com
@@ -890,6 +922,7 @@ if [ "$PARITY" = 1 ]; then
 	run_parity root
 	run_parity nonroot
 	run_nginx_root
+	run_nginx_linux
 fi
 
 say "running tests"
@@ -931,11 +964,17 @@ say "tests exited $status"
 
 if [ "$PARITY" = 1 ]; then
 	say "checking the parity logs and test.log skips (TC-46)"
-	for f in detach.log ops.log detach-nonroot.log ops-nonroot.log nginx-root.log test.log; do
+	for f in detach.log ops.log detach-nonroot.log ops-nonroot.log nginx-root.log nginx-linux.log test.log; do
 		docker cp "$LOGS/$f" "$container:/harness/logs/$f"
 	done
+	# CR-8: the check requires the nginx docker T1 cases in test.log, except
+	# on a narrowed run (RUN) and on the Pi-hole image, which has no nested
+	# Engine.
+	t1=0
+	[ -n "$RUN" ] || [ -n "$PIHOLE" ] || t1=1
 	set +e
 	docker exec -w /harness -e NEXUS_HARNESS=1 -e "NEXUS_HARNESS_ARCH=$goarch" -e NEXUS_HARNESS_LOGS=/harness/logs \
+		-e "NEXUS_HARNESS_NGINX_DOCKER_T1=$t1" \
 		"$container" /harness/integration.test -test.v -test.count=1 -test.run '^TestParitySuitesRanAsRoot$' 2>&1 |
 		tee "$LOGS/parity-check.log"
 	check=${PIPESTATUS[0]}

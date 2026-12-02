@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -509,11 +510,12 @@ func TestEngineErrClassification(t *testing.T) {
 		rows = append(rows, row{name: name, socket: socket, raw: raw, err: err, d: d})
 	}
 
-	absent := filepath.Join(t.TempDir(), "absent.sock")
+	absent := absentSocket(t)
 	eng, err := newEngine(absent)
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeLater(t, eng)
 	raw, cl, d := trackedCall(context.Background(), inspect(eng, "nginx"))
 	add("absent", absent, raw, cl, d)
 
@@ -522,12 +524,14 @@ func TestEngineErrClassification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeLater(t, eng)
 	raw, cl, d = trackedCall(context.Background(), inspect(eng, "nginx"))
 	add("refused", refused, raw, cl, d)
 
 	hung := newFakeEngine(t)
 	hung.setHang(true)
 	eng, _ = newEngine(hung.socket)
+	closeLater(t, eng)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	raw, cl, d = trackedCall(ctx, inspect(eng, "nginx"))
 	cancel()
@@ -535,6 +539,7 @@ func TestEngineErrClassification(t *testing.T) {
 
 	f := newFakeEngine(t)
 	eng, _ = newEngine(f.socket)
+	closeLater(t, eng)
 	raw, cl, d = trackedCall(context.Background(), inspect(eng, "nope"))
 	add("404", f.socket, raw, cl, d)
 	// engineAPI has no ContainerKill (D-15), so the 409 row's kill goes
@@ -557,6 +562,7 @@ func TestEngineErrClassification(t *testing.T) {
 	before := inspectOf(t, gc, "nginx")
 	g.dropAfterEffect("/restart")
 	geng, _ := newEngine(g.socket)
+	closeLater(t, geng)
 	raw, cl, d = trackedCall(context.Background(), func(ctx context.Context) (client.ContainerRestartResult, error) {
 		return geng.ContainerRestart(ctx, "nginx", client.ContainerRestartOptions{})
 	})
@@ -587,6 +593,36 @@ func TestEngineErrClassification(t *testing.T) {
 			t.Errorf("%s: Connected() true", r.name)
 		}
 		reason := engineReason(r.socket, r.err, timeout)
+		// CR-14, CR-18: each row's reason says what it is, and the absent and
+		// refused rows fail as ENOENT and ECONNREFUSED, not as a socket path
+		// too long for sun_path (EINVAL).
+		// moby wraps the dial error as text, so the premise is checked with
+		// a dial of the same path.
+		switch r.name {
+		case "absent", "refused":
+			want := syscall.ENOENT
+			if r.name == "refused" {
+				want = syscall.ECONNREFUSED
+			}
+			if c, err := net.Dial("unix", r.socket); !errors.Is(err, want) {
+				if c != nil {
+					_ = c.Close()
+				}
+				t.Errorf("%s: a dial of %s fails with %v; want %v", r.name, r.socket, err, want)
+			}
+		}
+		for name, want := range map[string]string{
+			"absent":  "the Docker Engine is not reachable at " + r.socket,
+			"refused": "the Docker Engine is not reachable at " + r.socket,
+			"404":     "refused the request: Error response from daemon: No such container: nope",
+			"409":     "refused the request: Error response from daemon: cannot kill container: nginx: ",
+			"500":     "failed the request",
+			"dropped": "ended before it answered",
+		} {
+			if r.name == name && !strings.Contains(reason, want) {
+				t.Errorf("%s: engineReason %q does not say %q", name, reason, want)
+			}
+		}
 		if r.name != "404" && r.name != "409" && r.name != "500" && !strings.Contains(reason, r.socket) {
 			t.Errorf("%s: engineReason %q does not name the socket", r.name, reason)
 		}
@@ -1650,13 +1686,13 @@ func TestAllowlistGainsMobyClosure(t *testing.T) {
 	}
 	git, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("needs git: %v", err)
+		skipUnlessRequired(t, requireGitBaseEnv, "needs git: %v", err)
 	}
 	show := exec.Command(git, "show", base+":internal/providers/nginx/testdata/allowed-modules.txt")
 	show.Dir = root
 	was, err := show.Output()
 	if err != nil {
-		t.Skipf("needs the base commit %s: %v", base, err)
+		skipUnlessRequired(t, requireGitBaseEnv, "needs the base commit %s: %v", base, err)
 	}
 	diff := exec.Command(git, "diff", "--exit-code", base, "--", "internal/providers/nginx/imports_test.go")
 	diff.Dir = root

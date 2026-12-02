@@ -222,6 +222,8 @@ var nginxRootCases = []string{
 	"TestDockerShadowIncludeDirMismatch", "TestDockerShadowTooLarge", "TestDockerShadowRestartSandwich",
 	"TestDockerShadowTimeout", "TestDockerShadowChildFailures", "TestDockerShadowIncludeDirThroughProc",
 	"TestDockerShadowContainerStoppedMidTest",
+	// CR-7: joinContainer's private remount, against a shared bind.
+	"TestJoinRemountIsolatesSharedBind",
 }
 
 // nginxRootSources are the nginx package's files of T0-root cases, and
@@ -230,7 +232,7 @@ var nginxRootCases = []string{
 // gate is joinEnv's.
 var (
 	nginxRootSources = []string{"dockershadow_linux_test.go", "nsjoin_linux_test.go",
-		"fakecontainer_linux_test.go"}
+		"fakecontainer_linux_test.go", "nsjoin_shared_linux_test.go"}
 	nginxRootCasesNotHere = []string{"TestShadowMatchesLiveAndLeavesHostUnchanged", "TestShadowTreeConstruction",
 		"TestShadowPropagationPrivate", "TestShadowSizeCap", "TestShadowMakesMissingPidDir",
 		"TestShadowChildNeedsOwnNamespace", "TestJoinRealContainer"}
@@ -362,6 +364,285 @@ func TestNginxRootCasesChecked(t *testing.T) {
 	}
 }
 
+// nginxLinuxCases are the nginx package's T0-linux cases (nginx-docker-
+// runtime CR-1): the Linux-only cases that need no root, which a macOS
+// `make check` skips or does not compile and the root harness run does not
+// name. run.sh runs them as the unprivileged parity user into
+// nginx-linux.log, and each must PASS there: a missing case, a FAIL or a
+// SKIP fails the check. TestNginxLinuxCasesComplete keeps the list whole,
+// and run.sh reads its -test.run from it.
+var nginxLinuxCases = []string{
+	// WI 4.2, TC-69 to TC-72 and TC-59: the docker reload, toggle and
+	// enabled-write cases, which need Linux for renames and fchown.
+	"TestDockerToggleWithReload", "TestDockerEnabledWrite", "TestDockerBadEnabledWriteRolledBack",
+	"TestDockerRejectedReloadRolledBack", "TestDockerReplacedBeforeReload", "TestDockerRestartedMidOperation",
+	"TestDockerReloadPausedAfterIdentification", "TestDockerReloadIdentityRecheck",
+	"TestDockerLongestPathWithinBound",
+	// WI 2.3, TC-36: the pidfd kill of an exec.
+	"TestExecPidfdKillIdentity",
+	// The Linux-only files' non-root cases: TC-138, TC-136, TC-135, TC-128
+	// and the docker shadow's input, AppArmor, SELinux and replacement
+	// refusals.
+	"TestPidfdSignal", "TestRunNginxChildTermGuard", "TestReapGroup", "TestContainerCgroups",
+	"TestShadowFilterRules", "TestForkExecUnderShadowFilter", "TestDockerShadowReplaced",
+	"TestDockerShadowAppArmorStaged", "TestDockerShadowSELinuxRefused", "TestReadShadowInputDocker",
+	"TestShadowInputDockerKeySet",
+	// The shadow selection's Linux branch (its helper.go source half needs
+	// run.sh's copy).
+	"TestDockerShadowSelection",
+}
+
+// nginxLinuxSources are the nginx package's Linux-only test files: a case
+// there that is neither a root case nor in nginxRootCasesNotHere must be in
+// nginxLinuxCases. nginxLinuxExtra are listed cases the scans below do not
+// find: TestDockerShadowSelection skips without helper.go beside the test
+// binary, and its Linux branch is selected by runtime.GOOS.
+var (
+	nginxLinuxSources = append(slices.Clone(nginxRootSources), "pidfd_linux_test.go", "shadowseccomp_linux_test.go")
+	nginxLinuxExtra   = []string{"TestDockerShadowSelection"}
+)
+
+// testBodies maps each Test function of src to its body, up to the next
+// top-level function.
+func testBodies(src string) map[string]string {
+	out := map[string]string{}
+	for _, chunk := range strings.Split(src, "\nfunc ")[1:] {
+		name, _, ok := strings.Cut(chunk, "(t *testing.T) {")
+		if !ok || !strings.HasPrefix(name, "Test") || strings.ContainsAny(name, " \n") {
+			continue
+		}
+		body, _, _ := strings.Cut(chunk, "\n}\n")
+		out[name] = body
+	}
+	return out
+}
+
+// linuxCaseNames are the cases of the nginx package's test files that run
+// only on Linux and need no root, given the sources by file name: a case of
+// a Linux-only file with no requireShadowRoot call, and a case of any file
+// that calls needLinux or skips when runtime.GOOS is not linux.
+func linuxCaseNames(srcs map[string]string) []string {
+	var out []string
+	for file, src := range srcs {
+		for name, body := range testBodies(src) {
+			switch {
+			case slices.Contains(nginxLinuxSources, file):
+				if !strings.Contains(body, "requireShadowRoot(t)") && !slices.Contains(nginxRootCasesNotHere, name) {
+					out = append(out, name)
+				}
+			case strings.Contains(body, "needLinux(t)"),
+				strings.Contains(body, `runtime.GOOS != "linux"`) && strings.Contains(body, "t.Skip("):
+				out = append(out, name)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// nginx-docker-runtime CR-1: every T0-linux case the package declares is in
+// nginxLinuxCases, and every listed case is one of them, an extra, or a
+// root case's sibling that exists in the package.
+func TestNginxLinuxCasesComplete(t *testing.T) {
+	dir := filepath.Join("..", "..", "internal", "providers", "nginx")
+	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
+	if err != nil || len(files) == 0 {
+		t.Skipf("the nginx package source is not beside this test: %v", err)
+	}
+	srcs := map[string]string{}
+	all := map[string]bool{}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcs[filepath.Base(f)] = string(b)
+		for name := range testBodies(string(b)) {
+			all[name] = true
+		}
+	}
+	found := linuxCaseNames(srcs)
+	for _, name := range found {
+		if !slices.Contains(nginxLinuxCases, name) {
+			t.Errorf("%s runs only on Linux without root but is not in nginxLinuxCases", name)
+		}
+	}
+	for _, name := range nginxLinuxCases {
+		switch {
+		case !all[name]:
+			t.Errorf("nginxLinuxCases lists %s, which is no Test function of the nginx package", name)
+		case !slices.Contains(found, name) && !slices.Contains(nginxLinuxExtra, name):
+			t.Errorf("nginxLinuxCases lists %s, which no scan of the Linux-only cases finds", name)
+		case slices.Contains(nginxRootCases, name):
+			t.Errorf("nginxLinuxCases lists the root case %s", name)
+		}
+	}
+	// The scan itself: planted cases are found, and a root case is not.
+	planted := linuxCaseNames(map[string]string{
+		"x_test.go": "x\nfunc TestPlantedA(t *testing.T) {\n\tneedLinux(t)\n}\n\nfunc TestPlantedB(t *testing.T) {\n" +
+			"\tif runtime.GOOS != \"linux\" {\n\t\tt.Skip(\"x\")\n\t}\n}\n\nfunc TestNotPlanted(t *testing.T) {\n}\n",
+		"pidfd_linux_test.go": "x\nfunc TestPlantedC(t *testing.T) {\n}\n\nfunc TestPlantedRoot(t *testing.T) {\n" +
+			"\trequireShadowRoot(t)\n}\n",
+	})
+	if want := []string{"TestPlantedA", "TestPlantedB", "TestPlantedC"}; !slices.Equal(planted, want) {
+		t.Errorf("linuxCaseNames of planted cases: %q, want %q", planted, want)
+	}
+}
+
+// nginxLinuxProblems checks nginx-linux.log's results: no case, subtest
+// included, fails or skips, and every case of nginxLinuxCases ran and
+// passed.
+func nginxLinuxProblems(rs []testResult) []string {
+	var p []string
+	for _, r := range rs {
+		if r.verdict == "FAIL" {
+			p = append(p, fmt.Sprintf("nginx-linux.log: %s FAIL", r.name))
+		}
+		top, _, _ := strings.Cut(r.name, "/")
+		if r.verdict == "SKIP" && top != r.name && slices.Contains(nginxLinuxCases, top) {
+			p = append(p, fmt.Sprintf("nginx-linux.log: %s skipped: %s", r.name, strings.TrimSpace(r.reason)))
+		}
+	}
+	for _, name := range nginxLinuxCases {
+		r, ok := verdictOf(rs, name)
+		switch {
+		case !ok:
+			p = append(p, fmt.Sprintf("nginx-linux.log: %s is missing: the nginx T0-linux case did not run", name))
+		case r.verdict != "PASS":
+			p = append(p, fmt.Sprintf("nginx-linux.log: %s is %s %s, want PASS as a non-root user on Linux", name,
+				r.verdict, strings.TrimSpace(r.reason)))
+		}
+	}
+	return p
+}
+
+// nginx-docker-runtime CR-1: the nginx-linux.log check fails on a synthetic
+// log with one listed case missing, one FAIL, one SKIP, and one skipped
+// subtest, naming the case each time.
+func TestNginxLinuxCasesChecked(t *testing.T) {
+	logOf := func(edit map[string]string) []testResult {
+		var b strings.Builder
+		for _, name := range nginxLinuxCases {
+			v, ok := edit[name]
+			if !ok {
+				v = "PASS"
+			}
+			b.WriteString("=== RUN   " + name + "\n")
+			switch v {
+			case "sub-skip":
+				b.WriteString("=== RUN   " + name + "/sub\n    x_test.go:1: toggles and writes need Linux\n" +
+					"    --- SKIP: " + name + "/sub (0.00s)\n--- PASS: " + name + " (0.01s)\n")
+				continue
+			case "SKIP":
+				b.WriteString("    x_test.go:1: toggles and writes need Linux\n")
+			}
+			b.WriteString("--- " + v + ": " + name + " (0.01s)\n")
+		}
+		path := filepath.Join(t.TempDir(), "nginx-linux.log")
+		if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return readResults(t, path)
+	}
+	if p := nginxLinuxProblems(logOf(nil)); len(p) != 0 {
+		t.Errorf("a log with every case PASS: %v", p)
+	}
+	// Leaving a case out of the log is what a -test.run that dropped its name does.
+	var dropped strings.Builder
+	for _, name := range nginxLinuxCases[1:] {
+		dropped.WriteString("=== RUN   " + name + "\n--- PASS: " + name + " (0.01s)\n")
+	}
+	path := filepath.Join(t.TempDir(), "nginx-linux.log")
+	if err := os.WriteFile(path, []byte(dropped.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		got  []string
+		want string
+	}{
+		{nginxLinuxProblems(readResults(t, path)), nginxLinuxCases[0] + " is missing"},
+		{nginxLinuxProblems(logOf(map[string]string{"TestDockerEnabledWrite": "FAIL"})), "TestDockerEnabledWrite FAIL"},
+		{nginxLinuxProblems(logOf(map[string]string{"TestPidfdSignal": "SKIP"})), "TestPidfdSignal is SKIP"},
+		{nginxLinuxProblems(logOf(map[string]string{"TestDockerToggleWithReload": "sub-skip"})),
+			"TestDockerToggleWithReload/sub skipped"},
+	} {
+		if g := strings.Join(c.got, "\n"); !strings.Contains(g, c.want) {
+			t.Errorf("problems %q, want one naming %q", g, c.want)
+		}
+	}
+}
+
+// nginxDockerT1Cases are the T1 cases of nginx_docker_test.go (nginx-docker-
+// runtime CR-8): the harness sets NEXUS_REQUIRE_DOCKER_NGINX=1, so each runs
+// and passes in test.log. TestNginxDockerT1CasesComplete keeps the list whole.
+var nginxDockerT1Cases = []string{
+	"TestNginxDockerCapabilityAvailable", "TestNginxDockerStatusReadback", "TestNginxDockerLifecycleConverges",
+	"TestNginxDockerConfigTest", "TestNginxDockerReloadConfirmed", "TestNginxDockerRestartPolicyAfterReload",
+	"TestNginxDockerBadWriteRolledBack", "TestNginxDockerWhatIf", "TestNginxDockerDisabledWrite",
+	"TestNginxDockerShadowUsesContainerDNS", "TestNginxDockerStoppedRefusals", "TestNginxDockerCrashLoopStart",
+	"TestNginxDockerHostModeRestored",
+}
+
+func TestNginxDockerT1CasesComplete(t *testing.T) {
+	b, err := os.ReadFile("nginx_docker_test.go")
+	if err != nil {
+		t.Skipf("nginx_docker_test.go is not beside this test: %v", err)
+	}
+	var found []string
+	for name := range testBodies(string(b)) {
+		found = append(found, name)
+	}
+	slices.Sort(found)
+	for _, name := range found {
+		if !slices.Contains(nginxDockerT1Cases, name) {
+			t.Errorf("%s is a case of nginx_docker_test.go but not in nginxDockerT1Cases", name)
+		}
+	}
+	for _, name := range nginxDockerT1Cases {
+		if !slices.Contains(found, name) {
+			t.Errorf("nginxDockerT1Cases lists %s, which is no case of nginx_docker_test.go", name)
+		}
+	}
+}
+
+// nginxDockerT1Problems checks test.log for the docker T1 cases: each ran and
+// passed. A narrowed run (RUN set) checks nothing: it is the one reason a
+// case may be absent, and the caller logs that it was not checked.
+func nginxDockerT1Problems(rs []testResult) []string {
+	var p []string
+	for _, name := range nginxDockerT1Cases {
+		r, ok := verdictOf(rs, name)
+		switch {
+		case !ok:
+			p = append(p, fmt.Sprintf("test.log: %s is missing: the nginx docker T1 case did not run", name))
+		case r.verdict != "PASS":
+			p = append(p, fmt.Sprintf("test.log: %s is %s %s, want PASS", name, r.verdict, strings.TrimSpace(r.reason)))
+		}
+	}
+	return p
+}
+
+func TestNginxDockerT1CasesChecked(t *testing.T) {
+	var b strings.Builder
+	for _, name := range nginxDockerT1Cases[1:] {
+		if name != "TestNginxDockerWhatIf" {
+			b.WriteString("=== RUN   " + name + "\n--- PASS: " + name + " (0.01s)\n")
+		}
+	}
+	b.WriteString("=== RUN   TestNginxDockerWhatIf\n    x_test.go:1: the nested Engine is unavailable\n" +
+		"--- SKIP: TestNginxDockerWhatIf (0.00s)\n")
+	path := filepath.Join(t.TempDir(), "test.log")
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(nginxDockerT1Problems(readResults(t, path)), "\n")
+	for _, want := range []string{nginxDockerT1Cases[0] + " is missing", "TestNginxDockerWhatIf is SKIP"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("problems %q, want one naming %q", got, want)
+		}
+	}
+}
+
 // nginx-provider TC-46: Parity suites run as root on both harnesses, and
 // gated cases are not silently skipped. run.sh runs this test on its own,
 // after integration.test, with the logs copied to $NEXUS_HARNESS_LOGS.
@@ -418,6 +699,10 @@ func TestParitySuitesRanAsRoot(t *testing.T) {
 	for _, p := range nginxRootProblems(readResults(t, filepath.Join(dir, "nginx-root.log"))) {
 		t.Error(p)
 	}
+	// The nginx package's T0-linux cases as the unprivileged user (CR-1).
+	for _, p := range nginxLinuxProblems(readResults(t, filepath.Join(dir, "nginx-linux.log"))) {
+		t.Error(p)
+	}
 	// The same suites as an unprivileged user pass too; there the root-only
 	// cases skip with "needs root" (CON-10 is the process backend without
 	// a cgroup).
@@ -442,6 +727,15 @@ func TestParitySuitesRanAsRoot(t *testing.T) {
 	// requireInit's reason; any other skip naming root, cgroups or an init
 	// system fails.
 	rs := readResults(t, filepath.Join(dir, "test.log"))
+	// CR-8: the nginx docker T1 cases ran and passed, unless run.sh narrowed
+	// the run (RUN) or this is the Pi-hole image, which has no nested Engine.
+	if os.Getenv("NEXUS_HARNESS_NGINX_DOCKER_T1") == "1" {
+		for _, p := range nginxDockerT1Problems(rs) {
+			t.Error(p)
+		}
+	} else {
+		t.Logf("test.log: the nginx docker T1 cases are not required on this run (RUN is set, or the Pi-hole image)")
+	}
 	var gated []string
 	for _, r := range rs {
 		if r.verdict == "FAIL" {

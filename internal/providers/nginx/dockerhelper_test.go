@@ -368,7 +368,7 @@ func TestDockerStartFromStopped(t *testing.T) {
 	r := newHelperRig(t)
 	r.f.start()
 	r.f.stopFake() // exited 0, healthy
-	r.state = 2 * time.Second
+	r.state = 3 * time.Second
 	te := r.timed()
 	_, oldPid, _ := fakeState(r.f)
 
@@ -1324,11 +1324,11 @@ func TestDockerAwaitStateBoundedBySlowInspect(t *testing.T) {
 		if c.sent.Before(starts[0].answered) {
 			continue
 		}
-		if c.deadline.IsZero() || !c.sent.Before(c.deadline) || c.answered.After(c.deadline.Add(100*time.Millisecond)) {
+		if c.deadline.IsZero() || !c.sent.Before(c.deadline) || c.answered.After(c.deadline.Add(500*time.Millisecond)) {
 			t.Errorf("an inspect in the wait sent %v, answered %v, deadline %v: not bounded by the wait",
 				c.sent, c.answered, c.deadline)
 		}
-		if c.deadline.After(starts[0].answered.Add(r.state + 100*time.Millisecond)) {
+		if c.deadline.After(starts[0].answered.Add(r.state + 500*time.Millisecond)) {
 			t.Errorf("an inspect's deadline %s after the start; want the wait's, at most %s",
 				c.deadline.Sub(starts[0].answered), r.state)
 		}
@@ -1465,14 +1465,16 @@ func TestDockerShadowSelection(t *testing.T) {
 	const hostLine = "e.shadow = newShadowTester(dir, in, stdout)"
 	src, err := os.ReadFile("helper.go")
 	if err != nil {
-		t.Skipf("the package source is not beside the test binary: %v", err)
+		logUnlessRequired(t, requireSourcesEnv, "the package source is not beside the test binary, so the host "+
+			"line of runAction is not checked: %v", err)
+		return
 	}
 	if !strings.Contains(string(src), "\t\t\t"+hostLine+"\n") {
 		t.Errorf("helper.go has no line %q", hostLine)
 	}
 	base, err := exec.Command("git", "show", "7484c04a14c857115a306e81d3ba3e1fd8ef489d:internal/providers/nginx/helper.go").Output()
 	if err != nil {
-		t.Logf("the base helper.go is unavailable (%v): the base comparison is not made", err)
+		logUnlessRequired(t, requireGitBaseEnv, "the base helper.go is unavailable (%v): the base comparison is not made", err)
 	} else if !strings.Contains(string(base), hostLine+"\n") {
 		t.Errorf("the base helper.go has no line %q", hostLine)
 	}

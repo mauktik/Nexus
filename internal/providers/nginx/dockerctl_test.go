@@ -458,7 +458,7 @@ func TestDockerControllerLogging(t *testing.T) {
 	if _, err := c.Do(ctx, svcctl.Stop, "nginx"); err != nil {
 		t.Fatal(err)
 	}
-	for {
+	for stopBy := time.Now().Add(10 * time.Second); ; {
 		st, err := c.Status(ctx, "nginx")
 		if err != nil {
 			t.Fatal(err)
@@ -466,6 +466,10 @@ func TestDockerControllerLogging(t *testing.T) {
 		if st.State == svcctl.Stopped {
 			break
 		}
+		if time.Now().After(stopBy) {
+			t.Fatalf("the container is still %s 10s after the stop", st.State)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	for range 5 {
 		if _, err := c.Status(ctx, "nginx"); err != nil {
@@ -630,7 +634,7 @@ func TestDockerController5xx(t *testing.T) {
 // Owner WI 2.2. Type: integration. Requirements: FR-4.
 func TestDockerControllerNoSocket(t *testing.T) {
 	for _, row := range []struct{ name, socket string }{
-		{"absent", t.TempDir() + "/absent.sock"},
+		{"absent", absentSocket(t)},
 		{"refused", refusedSocket(t)},
 	} {
 		t.Run(row.name, func(t *testing.T) {

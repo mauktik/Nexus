@@ -914,7 +914,14 @@ func TestDockerShadowChildFailures(t *testing.T) {
 		r.inspectAs(func(m map[string]any) { m["AppArmorProfile"] = profile })
 		defer r.inspectAs(nil)
 		_, err := r.whatIf(t, validSite)
-		couldNotRun(t, err, profile, "AppArmor exec profile")
+		// CR-19: the wording names the step and the profile, and says the
+		// profile is not loaded when the kernel answered ENOENT; EINVAL (no
+		// AppArmor LSM) is the other answer a host gives.
+		couldNotRun(t, err, "setting the AppArmor exec profile "+profile+": ")
+		if strings.Contains(err.Error(), "no such file or directory") &&
+			!strings.Contains(err.Error(), "(the profile is not loaded)") {
+			t.Errorf("%q answers ENOENT without saying the profile is not loaded", err)
+		}
 		nothingForked(t, r.fc)
 	})
 
@@ -1563,11 +1570,13 @@ func TestHostShadowSysProcAttrUnchanged(t *testing.T) {
 		host, herr := os.ReadFile("shadow_linux.go")
 		docker, derr := os.ReadFile("dockershadow_linux.go")
 		if herr != nil || derr != nil {
-			t.Skipf("the package source is not beside the test binary: %v", errors.Join(herr, derr))
+			skipUnlessRequired(t, requireSourcesEnv, "the package source is not beside the test binary: %v",
+				errors.Join(herr, derr))
 		}
 		base, err := exec.Command("git", "show", "7484c04a14c857115a306e81d3ba3e1fd8ef489d:internal/providers/nginx/shadow_linux.go").Output()
 		if err != nil {
-			t.Logf("the base shadow_linux.go is unavailable (%v): the base comparison is not made", err)
+			logUnlessRequired(t, requireGitBaseEnv, "the base shadow_linux.go is unavailable (%v): the base "+
+				"comparison is not made", err)
 			base = nil
 		}
 		for _, q := range sysProcAttrProblems(host, base, docker) {
@@ -1985,6 +1994,15 @@ func TestDockerShadowHelperKilled(t *testing.T) {
 		if err := h.Start(); err != nil {
 			t.Fatal(err)
 		}
+		// A failure below must not leave the helper, or a stopped child, behind
+		// (CR-19). Both calls are harmless after the normal path.
+		t.Cleanup(func() {
+			_ = h.Process.Kill()
+			_ = h.Wait()
+			if child > 0 {
+				_ = syscall.Kill(child, syscall.SIGKILL)
+			}
+		})
 		nginx, child = waitForShadowNginx(t, r.fc, h.Process.Pid)
 		if residual {
 			if err := syscall.Kill(child, syscall.SIGSTOP); err != nil {

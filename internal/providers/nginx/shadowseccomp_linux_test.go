@@ -488,8 +488,9 @@ func TestShadowFilterRules(t *testing.T) {
 	// from the required list: unfiltered, their results depend on the host's
 	// sysctls and threading, so they may give EPERM or EINVAL anyway.
 	if baseline != "" && baseline != "0" {
-		t.Logf("the test runs under %s seccomp filters of its own environment: the control's results are the "+
-			"environment's, so its required list is not checked:\n%s", baseline, reported)
+		logUnlessRequired(t, requireSourcesEnv, "the test runs under %s seccomp filters of its own environment: "+
+			"the control's results are the environment's, so its required list is not checked:\n%s", baseline,
+			reported)
 	} else {
 		for _, name := range []string{"keyctl", "clone3", "personality(ADDR_NO_RANDOMIZE)"} {
 			if !strings.Contains(reported, name+":") {
@@ -957,6 +958,8 @@ func runTermGuard(t *testing.T, scenario string, delay time.Duration) termGuardR
 		}
 		start = time.Now()
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			_ = cmd.Process.Kill() // the re-exec must not outlive the failed case
+			_ = cmd.Wait()
 			t.Fatal(err)
 		}
 	case "race":
@@ -964,6 +967,8 @@ func runTermGuard(t *testing.T, scenario string, delay time.Duration) termGuardR
 		time.Sleep(delay)
 		start = time.Now()
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			_ = cmd.Process.Kill() // the re-exec must not outlive the failed case
+			_ = cmd.Wait()
 			t.Fatal(err)
 		}
 	}
@@ -984,6 +989,9 @@ func runTermGuard(t *testing.T, scenario string, delay time.Duration) termGuardR
 	for _, pid := range []int{run.forked, run.nginx} {
 		if pid > 0 && pidAlive(pid) {
 			run.nginxAlive = true
+			// The case fails on this; the forked sleep must not outlive it
+			// (CR-19), whether the guard or a timeout left it.
+			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}
 	run.adopted = adopt(before, cmd.Process.Pid)
@@ -1090,6 +1098,10 @@ func TestRunNginxChildTermGuard(t *testing.T) {
 					forked++
 				} else {
 					notForked++
+				}
+				// Both outcomes seen: 20 more re-execs are plenty (CR-15).
+				if forked > 0 && notForked > 0 && i >= 19 {
+					break
 				}
 			}
 			if forked > 0 && notForked > 0 || t.Failed() {

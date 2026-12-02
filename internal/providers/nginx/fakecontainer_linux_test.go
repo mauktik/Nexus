@@ -133,6 +133,10 @@ type fakeContainerSpec struct {
 	CapLast         int      `json:"capLast,omitempty"`
 	ProcTmpfs       bool     `json:"procTmpfs,omitempty"`       // A tmpfs on /proc instead of a procfs (TC-ERR38)
 	PlainIncludeDir bool     `json:"plainIncludeDir,omitempty"` // /etc/nginx/conf.d not the includeDir's bind (TC-ERR33)
+	// SharedIncludeDir makes the includeDir's bind a shared mount with a
+	// peer at /nexus-peer, as a bind of `-v …:…:rshared` is: the hazard the
+	// private remount of joinContainer exists to remove (CR-7).
+	SharedIncludeDir bool `json:"sharedIncludeDir,omitempty"`
 }
 
 // fakeInitServeEnv carries the message queue's id to the init's second
@@ -219,6 +223,20 @@ func fakeContainerSetup(spec fakeContainerSpec) (int, error) {
 	if !spec.PlainIncludeDir {
 		if err := unix.Mount(spec.IncludeDir, filepath.Join(spec.Rootfs, fakeContainerIncludeDir), "", unix.MS_BIND, ""); err != nil {
 			return 0, fmt.Errorf("binding the includeDir: %w", err)
+		}
+		if spec.SharedIncludeDir {
+			// Unlike runc's default rprivate bind: shared, with a peer in the
+			// same namespace, so a copy of the namespace stays a peer of both.
+			conf, peer := filepath.Join(spec.Rootfs, fakeContainerIncludeDir), filepath.Join(spec.Rootfs, "nexus-peer")
+			if err := os.MkdirAll(peer, 0o755); err != nil {
+				return 0, fmt.Errorf("making the peer directory: %w", err)
+			}
+			if err := unix.Mount("", conf, "", unix.MS_SHARED, ""); err != nil {
+				return 0, fmt.Errorf("making the includeDir's bind shared: %w", err)
+			}
+			if err := unix.Mount(conf, peer, "", unix.MS_BIND, ""); err != nil {
+				return 0, fmt.Errorf("binding the peer of the includeDir's bind: %w", err)
+			}
 		}
 	}
 	if err := fakeDev(filepath.Join(spec.Rootfs, "dev"), spec.BlockDev); err != nil {
@@ -409,12 +427,13 @@ func refusedPort(t *testing.T) int {
 // nodev holding /dev/nexus-blk, the full root bounding set, and fakenginx
 // as its nginx.
 type fakeOptions struct {
-	caps            string         // "" or "extra-caps" (the full set), "docker-default" or "narrow"
-	deviceDeny      bool           // Block devices denied in its cgroup
-	probe           bool           // Its /usr/sbin/nginx is the shadow probe, a copy of the test binary
-	controls        map[string]any // fakenginx's controls
-	procTmpfs       bool           // A tmpfs on /proc instead of a procfs (TC-ERR38)
-	plainIncludeDir bool           // /etc/nginx/conf.d is a plain directory, not the includeDir's bind (TC-ERR33)
+	caps             string         // "" or "extra-caps" (the full set), "docker-default" or "narrow"
+	deviceDeny       bool           // Block devices denied in its cgroup
+	probe            bool           // Its /usr/sbin/nginx is the shadow probe, a copy of the test binary
+	controls         map[string]any // fakenginx's controls
+	procTmpfs        bool           // A tmpfs on /proc instead of a procfs (TC-ERR38)
+	plainIncludeDir  bool           // /etc/nginx/conf.d is a plain directory, not the includeDir's bind (TC-ERR33)
+	sharedIncludeDir bool           // The includeDir's bind is shared with a peer at /nexus-peer (CR-7)
 }
 
 // startFakeContainer starts a fake container over a fresh host includeDir.
@@ -460,7 +479,7 @@ func startFakeContainerWith(t *testing.T, opts fakeOptions) *fakeContainer {
 	fc.blk = firstBlockDev(t)
 	sp := fakeContainerSpec{Rootfs: fc.rootfs, IncludeDir: fc.includeDir, Hostname: fc.hostname, Port: fc.port,
 		PortMarker: fc.portMarker, Cgroups: fc.cgroup.dirs, BlockDev: fc.blk, ProcTmpfs: opts.procTmpfs,
-		PlainIncludeDir: opts.plainIncludeDir}
+		PlainIncludeDir: opts.plainIncludeDir, SharedIncludeDir: opts.sharedIncludeDir}
 	sp.CapBnd, sp.CapLast = fakeCapBnd(t, opts.caps)
 	spec, err := json.Marshal(sp)
 	if err != nil {

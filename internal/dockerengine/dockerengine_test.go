@@ -100,14 +100,14 @@ func TestConstructionMovedUnchanged(t *testing.T) {
 
 	git, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("steps 2 to 4 need git: %v", err)
+		skipUnlessRequired(t, "steps 2 to 4 need git: %v", err)
 	}
 	root := repoRoot(t)
 	show := exec.Command(git, "show", baseCommit+":internal/providers/docker/client.go")
 	show.Dir = root
 	base, err := show.Output()
 	if err != nil {
-		t.Skipf("steps 2 to 4 need the base commit %s: %v", baseCommit, err)
+		skipUnlessRequired(t, "steps 2 to 4 need the base commit %s: %v", baseCommit, err)
 	}
 
 	// Step 2: the base bodies print byte-equal to the moved ones. The one
