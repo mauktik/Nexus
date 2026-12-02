@@ -335,7 +335,11 @@ func TestNginxDockerSocketRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The docker provider's one-line delegation to the shared CheckSocket is
+	// not a copy (TC-104 requires it), so only a definition with a body of
+	// its own counts.
 	def := regexp.MustCompile(`(?m)^func [cC]heckSocket\(`)
+	delegation := regexp.MustCompile(`(?m)^func checkSocket\(socket string\) error \{ return dockerengine\.CheckSocket\(socket\) \}$`)
 	var defs []string
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -351,7 +355,7 @@ func TestNginxDockerSocketRejected(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if def.Match(src) {
+		if len(def.FindAll(src, -1)) > len(delegation.FindAll(src, -1)) {
 			defs = append(defs, p)
 		}
 		return nil
