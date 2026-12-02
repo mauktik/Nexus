@@ -15,3 +15,7 @@
 /.orbit
 /research/
 /planning/
+
+# Raw live-check transcripts name real hosts: never commit them
+/nginx-docker-check-*.txt
+/nginx-docker-*-check.txt

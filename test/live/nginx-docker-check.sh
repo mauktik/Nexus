@@ -5,7 +5,7 @@
 # the release tarball's nexusd, with providers.nginx.runtime: docker, against
 # a real rootful Docker host whose official nginx image runs standalone as
 # the container `nginx`, with restart policy `no` and the configuration
-# bind-mounted (`-v /srv/nginx:/etc/nginx`, includeDir /srv/nginx/conf.d).
+# bind-mounted (`-v /srv/nginx:/etc/nginx:ro`, includeDir /srv/nginx/conf.d).
 # It drives the real `nexus` CLI and reads every result back without Nexus:
 # `docker inspect`, `docker events`, the host's /proc, `sha256sum` and `ls`
 # on the host, `docker exec nginx cat /proc/1/mountinfo`, and curl (or
@@ -130,7 +130,11 @@ Options:
   --port N              the test site's port inside the container (default:
                         a random free one in 18100-18999)
   --transcript FILE     where to write the transcript (default:
-                        ./nginx-docker-check-<host>-<UTC time>.txt)
+                        ${TMPDIR:-/tmp}/nexus-live/nginx-docker-check-<host>-<UTC time>.txt,
+                        outside any checkout: it names the real host). A
+                        path inside a git work tree is refused unless git
+                        ignores it
+
   -h, --help            this text
 
 Environment:
@@ -149,7 +153,13 @@ Environment:
                only when set here.
   NEXUS_CHECK_SSH_OPTS  extra ssh options, word-split, such as "-p 2222"
   NGINX_DOCKER_CHECK_STATE  the state directory on the host (default
-               /var/lib/nexus-nginx-docker-check); the buildsys tests set it
+               /var/lib/nexus-nginx-docker-check); the buildsys tests set it.
+               --cleanup removes only the files this script wrote there
+               (state, state.new, snap.before, snap.after) and then the
+               directory if that left it empty; it refuses a directory that
+               holds anything else
+  NGINX_DOCKER_CHECK_SNAP_MAX  the most entries the snapshot of the bind
+               directory may hold (default 20000); a larger tree is refused
 
 Exit status: 0 every NFR-5 item passed (and the plan-only run); 1 an item
 or a check failed; 2 refused (a precondition failed, or step 0 stopped the
@@ -200,7 +210,18 @@ case $NXHOST_GIVEN in *[!A-Za-z0-9._-]*) echo "$PROG: --nexus-host is a configur
 if [ -z "$TRANSCRIPT" ]; then
 	_h=local
 	[ -z "$SSH_TARGET" ] || _h=${SSH_TARGET#*@}
-	TRANSCRIPT=./nginx-docker-check-$_h-$(date -u +%Y%m%dT%H%M%SZ).txt
+	_dir=${TMPDIR:-/tmp}/nexus-live
+	(umask 077; mkdir -p "$_dir") 2>/dev/null || { echo "$PROG: cannot create $_dir for the transcript; pass --transcript" >&2; exit 2; }
+	TRANSCRIPT=$_dir/nginx-docker-check-$_h-$(date -u +%Y%m%dT%H%M%SZ).txt
+fi
+# The raw transcript names the real host, NEXUS_URL and paths, and this
+# repository is public: refuse a transcript inside a git work tree unless git
+# ignores that name.
+_tdir=$(dirname "$TRANSCRIPT")
+if [ "$(git -C "$_tdir" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] &&
+	! git -C "$_tdir" check-ignore -q -- "$TRANSCRIPT" 2>/dev/null; then
+	echo "$PROG: the transcript $TRANSCRIPT is inside a git work tree and not ignored: it holds real host names and paths. Write it outside the checkout (the default), or under a name .gitignore covers" >&2
+	exit 2
 fi
 # Create the transcript exclusively and private: a name that already exists,
 # including a symlink planted at it, is refused rather than appended to, and
@@ -222,6 +243,7 @@ RESULTS=
 CHANGED=0 # the host holds something of this run, so an exit must undo it
 CLEANED=0
 HSUDO=0
+HXT=
 NXHOST=
 CTR=nginx
 INCDIR=
@@ -231,6 +253,7 @@ ROOTDIR=
 CINCDIR=
 SITE=
 SITE_W=
+SITE_EXTRA=
 RAND=
 ENABLED_EVER=0
 STOPPED_BY_US=0
@@ -336,7 +359,7 @@ rand_port() { echo $((18100 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' \n') % 90
 
 ssh_() {
 	# shellcheck disable=SC2086 # NEXUS_CHECK_SSH_OPTS is word-split on purpose.
-	ssh -o BatchMode=yes ${NEXUS_CHECK_SSH_OPTS:-} -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$SSH_TARGET" "$@"
+	ssh -o BatchMode=yes -o LogLevel=ERROR ${NEXUS_CHECK_SSH_OPTS:-} -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$SSH_TARGET" "$@"
 }
 
 # hx CMD: run the shell command CMD as root on the host, unlogged. HX_OUT
@@ -345,12 +368,15 @@ ssh_() {
 # never pipe into it, or HX_OUT and HX_RC are set in a subshell and lost.
 hx() { hx_in "$1" </dev/null; }
 hx_in() {
+	# HXT bounds each host command (a hung dockerd or docker exec must not
+	# block the cleanup); it is empty where the host has no timeout.
+	# shellcheck disable=SC2086 # HXT is "timeout N" or empty: word-split on purpose.
 	if [ -z "$SSH_TARGET" ]; then
-		HX_OUT=$(sh -c "$1" 2>&1)
+		HX_OUT=$($HXT sh -c "$1" 2>&1)
 	elif [ "$HSUDO" = 1 ]; then
-		HX_OUT=$(ssh_ "sudo -n sh -c $(shown "$1")" 2>&1)
+		HX_OUT=$(ssh_ "sudo -n ${HXT:+$HXT }sh -c $(shown "$1")" 2>&1)
 	else
-		HX_OUT=$(ssh_ "sh -c $(shown "$1")" 2>&1)
+		HX_OUT=$(ssh_ "${HXT:+$HXT }sh -c $(shown "$1")" 2>&1)
 	fi
 	HX_RC=$?
 }
@@ -385,6 +411,14 @@ host_root() {
 	fi
 }
 
+# host_timeout: HXT, "timeout 300" when the host has timeout, so no host
+# command can hang the run or its cleanup for longer than 5 minutes.
+host_timeout() {
+	HXT=
+	hx 'command -v timeout >/dev/null 2>&1'
+	[ "$HX_RC" -ne 0 ] || HXT='timeout 300'
+}
+
 host_in_container() {
 	hx '[ -e /.dockerenv ] || [ -e /run/.containerenv ] || grep -qa container= /proc/1/environ'
 	[ "$HX_RC" -eq 0 ]
@@ -399,7 +433,7 @@ save_state() {
 	printf 'site=%s\nport=%s\nincdir=%s\nsuffix=%s\ndsuffix=%s\nctr=%s\nrootdir=%s\nenabled_ever=%s\nstopped_by_us=%s\nlifecycle=%s\ninflight=%s\nnxhost=%s\n' \
 		"$SITE" "$PORT" "$INCDIR" "$SUFFIX" "$DSUFFIX" "$CTR" "$ROOTDIR" "$ENABLED_EVER" "$STOPPED_BY_US" "$LIFECYCLE" "$INFLIGHT" "$NXHOST_GIVEN" >"$TMPD/state"
 	hx_in "umask 077 && mkdir -p $H_STATE && cat >$H_STATE/state.new && mv -f $H_STATE/state.new $H_STATE/state" <"$TMPD/state"
-	[ "$HX_RC" -eq 0 ] || log "WARNING: could not write $H_STATE/state: $HX_OUT"
+	[ "$HX_RC" -eq 0 ] || { log "WARNING: could not write $H_STATE/state: $HX_OUT"; return 1; }
 }
 
 state_value() { printf '%s\n' "$STATE_TEXT" | sed -n "s/^$1=//p" | head -n 1; }
@@ -456,9 +490,11 @@ show_workers() {
 }
 
 # wait_reload MASTER OLD SECONDS: until no worker of OLD is still an active
-# worker of MASTER and there is a new one. 1 when SECONDS pass first, or the
-# master has no worker at all.
+# worker of MASTER and there is a new one. 1 when SECONDS pass first, the
+# master has no worker at all, or OLD is empty (nothing to wait for is not a
+# reload applied).
 wait_reload() {
+	[ -n "$2" ] || return 1
 	_wr=$(($(date +%s) + $3))
 	while :; do
 		workers_of "$1" || return 1
@@ -538,10 +574,20 @@ mountinfo() {
 
 # snap_cmd ROOT [EXCLUDE]: one line per entry under ROOT, leaving out the
 # files of the site EXCLUDE (and of EXCLUDE-w): type, mode, uid, gid, and
-# for a file its size, mtime and sha256; a symlink's target.
+# for a file its size, mtime and sha256; a symlink's target. Its status is
+# not 0 when find could not list ROOT (it was once lost to /dev/null, so two
+# empty snapshots compared equal).
 snap_cmd() {
 	# shellcheck disable=SC2016 # Expanded on the host.
-	printf '%s' 'X='"${2:-}"'; find '"$(shown "$1")"' -print 2>/dev/null | sort | while IFS= read -r f; do b=${f##*/}; if [ -n "$X" ]; then case $b in "$X".* | ."$X".* | "$X"-w.* | ."$X"-w.*) continue ;; esac; fi; if [ -L "$f" ]; then echo "L $(stat -c "%a %u %g" "$f") $f -> $(readlink "$f")"; elif [ -f "$f" ]; then echo "F $(stat -c "%a %u %g %s %Y" "$f") $(sha256sum <"$f" | cut -d" " -f1) $f"; elif [ -d "$f" ]; then echo "D $(stat -c "%a %u %g" "$f") $f"; else echo "O $(stat -c "%a %u %g" "$f") $f"; fi; done'
+	printf '%s' 'X='"${2:-}"'; L=$(mktemp) && { if find '"$(shown "$1")"' -print >"$L" 2>/dev/null; then sort "$L" | while IFS= read -r f; do b=${f##*/}; if [ -n "$X" ]; then case $b in "$X".* | ."$X".* | "$X"-w.* | ."$X"-w.*) continue ;; esac; fi; if [ -L "$f" ]; then echo "L $(stat -c "%a %u %g" "$f") $f -> $(readlink "$f")"; elif [ -f "$f" ]; then echo "F $(stat -c "%a %u %g %s %Y" "$f") $(sha256sum <"$f" | cut -d" " -f1) $f"; elif [ -d "$f" ]; then echo "D $(stat -c "%a %u %g" "$f") $f"; else echo "O $(stat -c "%a %u %g" "$f") $f"; fi; done; else false; fi; r=$?; rm -f "$L"; [ "$r" -eq 0 ]; }'
+}
+
+# snap_count ROOT: the number of entries under ROOT, at most SNAP_MAX + 1;
+# the snapshot hashes every file, so a huge tree is refused, not waited for.
+SNAP_MAX=${NGINX_DOCKER_CHECK_SNAP_MAX:-20000}
+snap_count() {
+	hx "find $(shown "$1") -print 2>/dev/null | head -n $((SNAP_MAX + 1)) | wc -l"
+	SNAP_N=$(printf '%s' "$HX_OUT" | tr -d ' \n')
 }
 
 # mounts: ROOTDIR, the host directory of the container's bind mount that
@@ -902,7 +948,7 @@ plan() {
 		log "  - wait for (or cancel, if queued) the operation an interrupted run left, remove"
 		log "    $INCDIR/nexus-check-<random>$SUFFIX (and ${SUFFIX}$DSUFFIX), start container $CTR"
 		log "    if the run stopped it, run nginx -t and nginx -s reload inside it if the site"
-		log "    was ever enabled, compare the sha256 of every other file, and remove $H_STATE."
+		log "    was ever enabled, compare the sha256 of every other file, and remove the state files in $H_STATE."
 		return
 		;;
 	esac
@@ -944,10 +990,14 @@ loud() {
 
 # remove_site: rm the disposable sites' files as root on the host (the
 # provider cannot delete).
+# SITE_EXTRA holds further leftover sites a --cleanup without state found.
 remove_site() {
-	{ [ -n "$SITE" ] && [ -n "$INCDIR" ]; } || return 0
-	_q=$(shown "$SITE")
-	hrun "cd $(shown "$INCDIR") && { ls -ln -- $_q.* .$_q.* $_q-w.* .$_q-w.* 2>/dev/null; rm -f -- $_q.* .$_q.* $_q-w.* .$_q-w.*; ls -a | grep -F -- $_q || echo '$SITE: no file left'; }"
+	[ -n "$INCDIR" ] || return 0
+	for _rs in $SITE $SITE_EXTRA; do
+		valid_site "$_rs" || continue
+		_q=$(shown "$_rs")
+		hrun "cd $(shown "$INCDIR") && { ls -ln -- $_q.* .$_q.* $_q-w.* .$_q-w.* 2>/dev/null; rm -f -- $_q.* .$_q.* $_q-w.* .$_q-w.*; ls -a | grep -F -- $_q || echo '$_rs: no file left'; }"
+	done
 }
 
 cleanup() {
@@ -1056,13 +1106,16 @@ cleanup() {
 	fi
 	SNAP_HAD=
 	if [ -n "$ROOTDIR" ]; then
-		hrun "[ ! -f $H_STATE/snap.before ] || { $(snap_cmd "$ROOTDIR" "$SITE"); } >$H_STATE/snap.after; [ ! -f $H_STATE/snap.before ] || diff $H_STATE/snap.before $H_STATE/snap.after"
+		hrun "[ ! -f $H_STATE/snap.before ] || { { $(snap_cmd "$ROOTDIR" "$SITE"); } >$H_STATE/snap.after && diff $H_STATE/snap.before $H_STATE/snap.after; }"
 		SNAP_RC=$HX_RC
 		hx "[ -f $H_STATE/snap.before ] && echo yes"
 		SNAP_HAD=$HX_OUT
 	fi
 	if [ "$KEEP_STATE" = 0 ]; then
-		hrun "rm -rf $H_STATE"
+		# Only the files this script wrote, by name, then rmdir: never rm -rf a
+		# path the operator can set (CR-2).
+		hrun "[ ! -d $H_STATE ] || { rm -f -- $H_STATE/state $H_STATE/state.new $H_STATE/snap.before $H_STATE/snap.after; rmdir $H_STATE; }"
+		[ "$HX_RC" -eq 0 ] || loud "$H_STATE was not removed: it holds something this script did not write. Look at it, remove what is not yours, and rmdir it; a new --yes run refuses while it exists"
 	else
 		log "the state stays in $H_STATE, so that --yes --cleanup can finish the job"
 	fi
@@ -1070,11 +1123,16 @@ cleanup() {
 }
 
 final_checks() {
-	[ "${SNAP_HAD:-}" = yes ] || return 0
+	if [ "${SNAP_HAD:-}" != yes ]; then
+		# A run that changed the host must have a snapshot to compare (CR-10).
+		[ "$MODE" != main ] || [ "$CHANGED" != 1 ] ||
+			result untouched FAIL "there is no snapshot of the bind directory to compare: nothing proves it untouched"
+		return 0
+	fi
 	if [ "${SNAP_RC:-1}" -eq 0 ]; then
 		result untouched PASS "every other file under $ROOTDIR is byte-identical to the snapshot (type, mode, owner, size, mtime, sha256)"
 	else
-		result untouched FAIL "files under $ROOTDIR DIFFER from the snapshot (the diff is above) - check them now"
+		result untouched FAIL "files under $ROOTDIR DIFFER from the snapshot, or could not be read (the diff or error is above) - check them now"
 	fi
 }
 
@@ -1329,7 +1387,19 @@ step3() {
 	log "  t1 (host clock): ${_t1:-unknown}"
 	_ev=unread
 	if [ -n "$_t0" ] && [ -n "$_t1" ]; then
-		hrun "timeout 30 docker events --since $_t0 --until $_t1 --filter container=$(shown "$CTR") --filter event=kill"
+		# date +%s truncates to whole seconds, and docker events takes --until
+		# as exactly that second: an Engine kill in the rest of t1's second
+		# would be filtered out. So the window ends at t1 + 1, read once the
+		# host's clock has passed it (CR-9).
+		_u=$((_t1 + 1))
+		_k=0
+		while [ "$_k" -lt 5 ]; do
+			host_time
+			{ [ -n "$T" ] && [ "$T" -ge "$_u" ]; } && break
+			sleep 1
+			_k=$((_k + 1))
+		done
+		hrun "timeout 30 docker events --since $_t0 --until $_u --filter container=$(shown "$CTR") --filter event=kill"
 		[ "$HX_RC" -ne 0 ] || _ev=$HX_OUT
 	fi
 
@@ -1448,10 +1518,28 @@ step6() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM HUP
 
+# state_dir_ours: --cleanup deletes files in $H_STATE, so it refuses a directory
+# that is not this script's: a symlink, one holding anything but the files the
+# script writes, or one holding none of them (CR-2). An absent one is fine.
+state_dir_ours() {
+	# shellcheck disable=SC2016 # Expanded on the host.
+	hx 'd='"$H_STATE"'; [ -e "$d" ] || [ -L "$d" ] || exit 0; [ ! -L "$d" ] || exit 3; [ -d "$d" ] || exit 3; n=0; for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$f" ] || [ -L "$f" ] || continue; case ${f##*/} in state | state.new | snap.before | snap.after) n=$((n + 1)) ;; *) exit 4 ;; esac; done; [ "$n" -gt 0 ] || exit 5'
+	case $HX_RC in
+	0) ;;
+	3) refuse "$H_STATE is a symlink or not a directory: --cleanup will not touch it" ;;
+	4) refuse "$H_STATE holds files this script did not write: --cleanup deletes only state, state.new, snap.before and snap.after there, so it will not touch it. Is NGINX_DOCKER_CHECK_STATE a directory of something else?" ;;
+	5) refuse "$H_STATE exists but holds none of this script's files (state, state.new, snap.before, snap.after): it is not an earlier run's. Remove it by hand if it is yours" ;;
+	*) refuse "could not inspect $H_STATE (exit $HX_RC): $HX_OUT" ;;
+	esac
+}
+
 host_root
+host_timeout
 header
+valid_num "$SNAP_MAX" && [ "$SNAP_MAX" -gt 0 ] || refuse "NGINX_DOCKER_CHECK_SNAP_MAX is a positive number: $(shown "$SNAP_MAX")"
 if [ "$MODE" = cleanup ]; then
 	token_env_check
+	state_dir_ours
 	if load_state; then
 		log "state of the interrupted run ($H_STATE/state):"
 		printf '%s\n' "$STATE_TEXT" | sed 's/^/  /' | tee -a "$TRANSCRIPT"
@@ -1461,13 +1549,19 @@ if [ "$MODE" = cleanup ]; then
 		provider || refuse "without state in $H_STATE, --cleanup needs the provider (NEXUS_TOKEN or --nexus-host) to name the include directory"
 		hx "cd $(shown "$INCDIR") && ls -a | grep -E '^\\.?nexus-check-[0-9a-f]{8}' | sed -n 's/^\\.\\{0,1\\}\\(nexus-check-[0-9a-f]\\{8\\}\\).*/\\1/p' | sort -u"
 		SITE=$(printf '%s\n' "$HX_OUT" | head -n 1)
-		log "no state in $H_STATE; a disposable site in $INCDIR: ${SITE:-none}"
+		SITE_EXTRA=$(printf '%s\n' "$HX_OUT" | sed -n '2,$p' | tr '\n' ' ')
+		log "no state in $H_STATE; disposable sites in $INCDIR: ${SITE:-none} ${SITE_EXTRA}"
 		# Without state, a site of this script that exists may have been
 		# enabled: reload to be safe.
 		[ -z "$SITE" ] || ENABLED_EVER=1
 	fi
 	hx "docker exec $(shown "$CTR") curl --version"
-	[ "$HX_RC" -ne 0 ] || FETCH=curl
+	if [ "$HX_RC" -eq 0 ]; then
+		FETCH=curl
+	else
+		hx "docker exec $(shown "$CTR") wget --help"
+		case $HX_OUT in *[Uu]sage*) FETCH=wget ;; esac
+	fi
 	plan
 	[ "$YES" = 1 ] || { log ""; log "nothing was changed: re-run with --yes to do the above"; exit 0; }
 	CHANGED=1
@@ -1518,14 +1612,22 @@ fi
 [ "$PROVIDER_OK" = 1 ] || refuse "the provider is not running nginx with runtime: docker (nexus nginx get, above)"
 [ -n "$ROOTDIR" ] || refuse "no bind mount of container $CTR covers the include directory $INCDIR"
 [ -n "$PORT" ] || refuse "no spare port inside container $CTR"
+{ [ "$LIFECYCLE" != 1 ] || [ "$KERNEL_OK" = 1 ]; } ||
+	refuse "--with-lifecycle on kernel $ID_KERNEL (older than 5.3, A-31): the run would stop and restart nginx for a result that cannot pass; nothing was changed. Run without --with-lifecycle, or on a newer kernel"
 fetch_tool
 log "  readback of the test port with: docker exec $CTR $FETCH"
 hx "cd $(shown "$INCDIR") || exit 2; ls -a | grep -E '^\\.?nexus-check-'"
 [ "$HX_RC" -eq 1 ] || refuse "$INCDIR already has nexus-check-* entries (${HX_OUT:-it could not be listed}): an earlier run left them; run with --yes --cleanup, or remove them by hand"
 
+snap_count "$ROOTDIR"
+{ valid_num "$SNAP_N" && [ "$SNAP_N" -gt 0 ]; } || refuse "cannot list $ROOTDIR on the host, so there is nothing to snapshot: ${HX_OUT:-no output}"
+[ "$SNAP_N" -le "$SNAP_MAX" ] || refuse "$ROOTDIR holds more than $SNAP_MAX entries, too many to hash before and after: bind a smaller directory, or raise NGINX_DOCKER_CHECK_SNAP_MAX"
+
 CHANGED=1
-save_state
+save_state || refuse "cannot write the state in $H_STATE on the host: the cleanup of an interrupted run needs it"
 hrun "{ $(snap_cmd "$ROOTDIR" "$SITE"); } >$H_STATE/snap.before && wc -l <$H_STATE/snap.before"
+_sn=$(printf '%s\n' "$HX_OUT" | tail -n 1 | tr -d ' ')
+{ [ "$HX_RC" -eq 0 ] && valid_num "$_sn" && [ "$_sn" -gt 0 ]; } || refuse "the snapshot of $ROOTDIR failed or is empty (exit $HX_RC): the untouched check would compare nothing"
 step1
 if [ "$KERNEL_OK" = 1 ]; then
 	site_add
@@ -1545,6 +1647,8 @@ cleanup
 final_checks
 token_check
 CHANGED=0
+# Exit 0 needs an untouched result (a FAIL exits 1 above), not only the six items.
+printf '%s\n' "$RESULTS" | grep -q '^untouched|' || result untouched FAIL "no untouched result was recorded"
 verdicts
 summary
 [ "$FAILS" -eq 0 ] || exit 1

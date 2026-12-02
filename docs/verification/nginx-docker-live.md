@@ -39,8 +39,12 @@ over SSH. It records six items, the six of NFR-5:
 2. start, stop and restart, each read back with `docker inspect` (only with
    `--with-lifecycle`);
 3. a reload, confirmed, with the master and the workers read from the
-   host's `/proc`, no Engine `kill` event and an unchanged `RestartCount`:
-   the `SIGHUP` went by pidfd, not through the Engine (D-15);
+   host's `/proc`, no Engine `kill` event in `docker events` and an
+   unchanged `.State.Pid` and `StartedAt`: the `SIGHUP` went by pidfd, not
+   through the Engine (D-15). With restart policy `no`, an Engine `kill -s
+   HUP` leaves `RestartCount`, `Pid` and `StartedAt` as they were, so only
+   the events window tells the two apart; the script reads it to the end of
+   the second after the check, since `date +%s` truncates;
 4. an invalid write to an enabled site, rolled back to the same SHA-256,
    with nginx still serving;
 5. `whatIf`, valid and invalid, leaving no trace in the container's mounts
@@ -159,17 +163,22 @@ From the checkout, with the `nexus` CLI of the release on the `PATH`:
    not exactly a release tag (`v<major>.<minor>.<patch>`, with an optional
    `-rc<n>`; a `git describe` form such as `v0.1.0-rc5-3-g1a2b3c4`, a
    `-dirty` or a `dev` build names no single commit). On a kernel below 5.3
-   it stops before item 3, after items 1 and 2.
+   `--with-lifecycle` is refused at this step, with nothing changed; without
+   it the run stops before item 3, after item 1.
 
 1. Read the plan. This changes nothing:
 
    ```
    NEXUS_TOKEN=<token> NEXUS_URL=https://example.com:7443 \
      sh test/live/nginx-docker-check.sh --ssh root@example.com \
-     --release-sha256 <hex> --transcript nginx-docker-0-plan.txt
+     --release-sha256 <hex> --transcript "${TMPDIR:-/tmp}/nexus-live/nginx-docker-0-plan.txt"
    ```
 
-   Check the run identity, the bind mount it found and the chosen port.
+   Check the run identity, the bind mount it found and the chosen port. The
+   raw transcript names the real host, so it is written outside the
+   checkout by default (`${TMPDIR:-/tmp}/nexus-live/`), and the script
+   refuses a `--transcript` inside a git work tree unless git ignores that
+   name. Never `git add` it before it is scrubbed (step 5).
 
 2. The check, in a maintenance window, with the lifecycle steps. **Every
    site the container serves is offline from the stop until the start, a
@@ -178,7 +187,8 @@ From the checkout, with the `nexus` CLI of the release on the `PATH`:
    ```
    NEXUS_TOKEN=<token> NEXUS_URL=https://example.com:7443 \
      sh test/live/nginx-docker-check.sh --ssh root@example.com \
-     --release-sha256 <hex> --yes --with-lifecycle --transcript nginx-docker-1-check.txt
+     --release-sha256 <hex> --yes --with-lifecycle \
+     --transcript "${TMPDIR:-/tmp}/nexus-live/nginx-docker-1-check.txt"
    ```
 
    Without `--with-lifecycle` item 2 does not run, its slots stay blank and
@@ -243,7 +253,9 @@ Press Ctrl-C **once**. The EXIT trap then ignores further interrupts and:
 4. lists the include directory: any `nexus-check-*` entry left fails
    `cleanup-removed`, and the state is kept;
 5. compares the snapshot, writes the page's sections with whatever items
-   ran (the others stay blank), prints the summary, and removes its state.
+   ran (the others stay blank), prints the summary, and removes its state:
+   the files it wrote there (`state`, `state.new`, `snap.before`,
+   `snap.after`), by name, and then the directory if that left it empty.
 
 If even that is cut short (a `kill -9`, the SSH link lost), the state stays
 in `/var/lib/nexus-nginx-docker-check` on the host, a new run refuses to
@@ -252,11 +264,14 @@ start, and this undoes it:
 ```
 NEXUS_TOKEN=<token> NEXUS_URL=https://example.com:7443 \
   sh test/live/nginx-docker-check.sh --ssh root@example.com --yes --cleanup \
-  --transcript nginx-docker-cleanup.txt
+  --transcript "${TMPDIR:-/tmp}/nexus-live/nginx-docker-cleanup.txt"
 ```
 
-Without the state file, `--cleanup` asks the provider for the include
-directory and looks for `nexus-check-<8 hex>` entries there.
+`--cleanup` refuses a state directory that holds anything but those four
+files, or none of them (for example when `NGINX_DOCKER_CHECK_STATE` names
+another program's directory): it deletes nothing there. Without the state
+file, `--cleanup` asks the provider for the include directory and removes
+every `nexus-check-<8 hex>` entry it finds there.
 
 ## How the readbacks are done
 

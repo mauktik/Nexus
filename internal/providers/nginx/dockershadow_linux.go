@@ -162,10 +162,13 @@ func containerCgroups(pid int) (lines []string, dirs []*os.File, err error) {
 				return fail(fmt.Errorf("cgroup line %q: no mount for its controllers", line))
 			}
 		}
-		if !strings.HasPrefix(path, m.root) {
+		// The path must be the mount's root or lie below it: a string prefix
+		// alone takes /dockerx for root /docker (CR-12).
+		rel, ok := relBeneath(filepath.Clean(path), filepath.Clean(m.root))
+		if !ok {
 			return fail(fmt.Errorf("cgroup line %q is outside the mount root %s", line, m.root))
 		}
-		dir := filepath.Join(m.point, strings.TrimPrefix(path, m.root))
+		dir := filepath.Join(m.point, rel)
 		f, err := os.OpenFile(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return fail(fmt.Errorf("cgroup line %q: %w", line, err))

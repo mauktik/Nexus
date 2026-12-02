@@ -501,7 +501,7 @@ func TestNginxDockerCheckPlanOnly(t *testing.T) {
 	sh := ndShims(t)
 	// No NEXUS_TOKEN and no flags: the plan only.
 	env := append(envWithout("NEXUS_TOKEN", "NEXUS_URL", "NEXUS_HOST", "NGINX_DOCKER_CHECK_TOKEN_FD"),
-		"PATH="+sh.dir+":/usr/bin:/bin", "NGINX_DOCKER_CHECK_STATE="+sh.state)
+		"PATH="+sh.dir+":/usr/bin:/bin", "NGINX_DOCKER_CHECK_STATE="+sh.state, "TMPDIR="+sh.work)
 	out, code := run(t, sh.work, env, "sh", filepath.Join(root, nginxDockerCheck))
 	t.Logf("sh %s: exit %d\n%s", nginxDockerCheck, code, out)
 	if code != 0 {
@@ -677,7 +677,7 @@ func TestNginxDockerCheckTokenHandling(t *testing.T) {
 	// fingerprint read from nexusd on the host.
 	env := append(envWithout("NEXUS_TOKEN", "NEXUS_URL", "NEXUS_HOST", "NGINX_DOCKER_CHECK_TOKEN_FD"),
 		"PATH="+sh.dir+":/usr/bin:/bin", "NEXUS_TOKEN="+tok, "NEXUS_URL=http://127.0.0.1:7443",
-		"NGINX_DOCKER_CHECK_STATE="+sh.state)
+		"NGINX_DOCKER_CHECK_STATE="+sh.state, "TMPDIR="+sh.work)
 	out, code := run(t, sh.work, env, "sh", filepath.Join(root, nginxDockerCheck), "--yes", "--transcript", transcript,
 		"--release-sha256", sh.sum)
 	t.Logf("sh %s --yes: exit %d\n%s", nginxDockerCheck, code, out)
@@ -1004,4 +1004,206 @@ func TestNginxDockerFilesFollowConventions(t *testing.T) {
 	}
 	// internal/problem declares no new type: TestRegistryMatchesTable (internal/problem) passes
 	// unedited; the CI gate's git diff of internal/problem/types.go against the base is empty.
+}
+
+// TestNginxDockerStoppedWhatIfSlug is CR-4: the docs give a whatIf on a
+// stopped container the slug the code returns, nginx-not-running (OQ-1,
+// TC-ERR37), in the stopped-container table and the Problem types table.
+func TestNginxDockerStoppedWhatIfSlug(t *testing.T) {
+	doc := readDoc(t, "docs/nginx.md")
+	var rows int
+	for _, l := range strings.Split(doc, "\n") {
+		switch {
+		case strings.HasPrefix(l, "| `whatIf` |"):
+			rows++
+			if !strings.Contains(l, "`nginx-not-running`") || strings.Contains(l, "dependency-unavailable") {
+				t.Errorf("the stopped-container row for whatIf must say nginx-not-running: %s", l)
+			}
+		case strings.HasPrefix(l, "| `nginx-not-running`"):
+			if !strings.Contains(l, "`whatIf`") {
+				t.Errorf("the nginx-not-running Problem types row does not name a whatIf: %s", l)
+			}
+		case strings.HasPrefix(l, "| `dependency-unavailable`"):
+			if strings.Contains(l, "`whatIf`") {
+				t.Errorf("the dependency-unavailable Problem types row names a whatIf: %s", l)
+			}
+		}
+	}
+	if rows != 1 {
+		t.Errorf("found %d whatIf rows in the stopped-container table; want 1", rows)
+	}
+}
+
+// ndEnv is the live script's environment for a shim run: a token and a plain
+// http URL (so no fingerprint is read), the shims on PATH, and TMPDIR inside
+// the test's directory.
+func ndEnv(sh ndShim, state string) []string {
+	return append(envWithout("NEXUS_TOKEN", "NEXUS_URL", "NEXUS_HOST", "NGINX_DOCKER_CHECK_TOKEN_FD", "TMPDIR"),
+		"PATH="+sh.dir+":/usr/bin:/bin", "NEXUS_TOKEN=nexus-tok-"+strings.Repeat("7a", 8),
+		"NEXUS_URL=http://127.0.0.1:7443", "NGINX_DOCKER_CHECK_STATE="+state, "TMPDIR="+sh.work)
+}
+
+// TestNginxDockerCheckCleanupKeepsForeignFiles is CR-2: --cleanup deletes
+// only the files the script wrote in its state directory, by name, then
+// rmdir; a directory holding anything else, or none of them, is refused and
+// untouched, and the script has no rm -rf of the directory.
+func TestNginxDockerCheckCleanupKeepsForeignFiles(t *testing.T) {
+	root := repoRoot(t)
+	script := filepath.Join(root, nginxDockerCheck)
+	if b, err := os.ReadFile(script); err != nil {
+		t.Fatal(err)
+	} else if regexp.MustCompile(`rm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+[^\n]*H_STATE`).Match(b) {
+		t.Errorf("%s removes its state directory recursively", nginxDockerCheck)
+	}
+	stateText := "site=nexus-check-0123abcd\nport=18123\nincdir=%s\nsuffix=.conf\ndsuffix=.disabled\nctr=nginx\n" +
+		"rootdir=\nenabled_ever=0\nstopped_by_us=0\nlifecycle=0\ninflight=\nnxhost=\n"
+	for _, row := range []struct {
+		name    string
+		files   map[string]string
+		refused bool
+		gone    bool // the directory is removed
+	}{
+		{"an operator's directory", map[string]string{"tokens.db": "x", "config.yaml": "y"}, true, false},
+		{"our state beside a foreign file", map[string]string{"state": "", "keep.txt": "z"}, true, false},
+		{"an empty directory", map[string]string{}, true, false},
+		{"only our files", map[string]string{"state": "", "snap.before": "F\n", "state.new": "x"}, false, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sh := ndShims(t)
+			state := filepath.Join(sh.work, "operator-dir")
+			if err := os.MkdirAll(state, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			inc := filepath.Join(filepath.Dir(sh.work), "srv", "conf.d")
+			for name, text := range row.files {
+				if name == "state" {
+					text = fmt.Sprintf(stateText, inc)
+				}
+				if err := os.WriteFile(filepath.Join(state, name), []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, code := run(t, sh.work, ndEnv(sh, state), "sh", script, "--yes", "--cleanup",
+				"--transcript", filepath.Join(sh.work, "t.txt"))
+			t.Logf("exit %d\n%s", code, out)
+			if row.refused {
+				if code != 2 || !strings.Contains(out, "REFUSED") {
+					t.Errorf("exit %d; want 2 with REFUSED", code)
+				}
+				for name := range row.files {
+					if _, err := os.Stat(filepath.Join(state, name)); err != nil {
+						t.Errorf("the refused cleanup removed %s: %v", name, err)
+					}
+				}
+				return
+			}
+			if _, err := os.Stat(state); err == nil {
+				t.Errorf("the state directory is still there after a cleanup of only the script's files")
+			}
+		})
+	}
+}
+
+// TestNginxDockerCheckStateWriteFailure is CR-10: a run that cannot write
+// its state refuses before it changes anything, instead of going on with no
+// snapshot to compare and nothing for --cleanup to recover from.
+func TestNginxDockerCheckStateWriteFailure(t *testing.T) {
+	root := repoRoot(t)
+	sh := ndShims(t)
+	blocker := filepath.Join(sh.work, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code := run(t, sh.work, ndEnv(sh, filepath.Join(blocker, "state")), "sh", filepath.Join(root, nginxDockerCheck),
+		"--yes", "--release-sha256", sh.sum, "--transcript", filepath.Join(sh.work, "t.txt"))
+	t.Logf("exit %d\n%s", code, out)
+	if code != 2 || !strings.Contains(out, "cannot write the state") {
+		t.Errorf("exit %d; want 2 with \"cannot write the state\"", code)
+	}
+	// Before the state is written, the run reads only: no operation, no
+	// container lifecycle call. (ndMutatingCalls also flags the read-only
+	// docker exec of curl, which the plan needs.)
+	for _, p := range ndMutatingCalls(sh.calls(t)) {
+		if strings.HasPrefix(p, "nexus ") || !strings.HasPrefix(p, "docker exec ") {
+			t.Errorf("a run that could not write its state made a changing call: %s", p)
+		}
+	}
+}
+
+// TestNginxDockerCheckTranscriptLocation is CR-11: the default transcript is
+// outside the working directory, and a transcript inside a git work tree is
+// refused unless git ignores it.
+func TestNginxDockerCheckTranscriptLocation(t *testing.T) {
+	root := repoRoot(t)
+	script := filepath.Join(root, nginxDockerCheck)
+	t.Run("default", func(t *testing.T) {
+		sh := ndShims(t)
+		out, code := run(t, sh.work, ndEnv(sh, sh.state), "sh", script)
+		if code != 0 {
+			t.Fatalf("plan-only exit %d\n%s", code, out)
+		}
+		if m, _ := filepath.Glob(filepath.Join(sh.work, "nginx-docker-check-*.txt")); len(m) != 0 {
+			t.Errorf("the default transcript is in the working directory: %v", m)
+		}
+		m, _ := filepath.Glob(filepath.Join(sh.work, "nexus-live", "nginx-docker-check-*.txt"))
+		if len(m) != 1 {
+			t.Errorf("want one default transcript under $TMPDIR/nexus-live, got %v", m)
+		}
+	})
+	t.Run("inside a work tree", func(t *testing.T) {
+		gitPath, err := exec.LookPath("git")
+		if err != nil {
+			t.Skip("git is not on PATH")
+		}
+		sh := ndShims(t)
+		repo := filepath.Join(sh.work, "repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if o, err := exec.Command(gitPath, "-C", repo, "init", "-q").CombinedOutput(); err != nil {
+			t.Skipf("git init: %v\n%s", err, o)
+		}
+		if err := os.Remove(filepath.Join(sh.dir, "git")); err != nil {
+			t.Fatal(err)
+		}
+		env := append(ndEnv(sh, sh.state), "PATH="+sh.dir+":"+filepath.Dir(gitPath)+":/usr/bin:/bin")
+		tr := filepath.Join(repo, "nginx-docker-check-x.txt")
+		out, code := run(t, sh.work, env, "sh", script, "--transcript", tr)
+		if code != 2 || !strings.Contains(out, "inside a git work tree") {
+			t.Errorf("exit %d; want 2 and a refusal of a transcript in a work tree\n%s", code, out)
+		}
+		if _, err := os.Stat(tr); err == nil {
+			t.Errorf("the refused transcript was created")
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("/nginx-docker-check-*.txt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, code := run(t, sh.work, env, "sh", script, "--transcript", tr); code != 0 {
+			t.Errorf("an ignored transcript: exit %d\n%s", code, out)
+		}
+	})
+}
+
+// TestNginxDockerCheckIgnoredTranscriptNames is CR-11: the repository's
+// .gitignore covers the names the script and the page use.
+func TestNginxDockerCheckIgnoredTranscriptNames(t *testing.T) {
+	root := repoRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"/nginx-docker-check-*.txt", "/nginx-docker-*-check.txt"} {
+		if !strings.Contains(string(b), want+"\n") {
+			t.Errorf(".gitignore lacks %s", want)
+		}
+	}
+	page := readDoc(t, "docs/verification/nginx-docker-live.md")
+	for _, l := range strings.Split(page, "\n") {
+		if i := strings.Index(l, "--transcript "); i >= 0 {
+			arg := strings.Fields(l[i+len("--transcript "):])[0]
+			if !strings.Contains(arg, "TMPDIR") && !strings.HasPrefix(arg, "/") {
+				t.Errorf("the page writes a raw transcript into the checkout: %s", l)
+			}
+		}
+	}
 }

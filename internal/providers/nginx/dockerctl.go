@@ -51,9 +51,10 @@ func (e notSentError) Unwrap() error { return svcctl.ErrNotStarted }
 // (A-11).
 const dockerDefaultStopTimeout = 10
 
-// containerIDRef matches a container ID as container.name may hold it: 12
-// to 64 lowercase hex digits.
-var containerIDRef = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
+// containerIDRef matches a container ID as container.name may hold it: the
+// Engine resolves any unique prefix of an ID (after an exact ID and a name),
+// so any run of lowercase hex digits may be one (CR-3).
+var containerIDRef = regexp.MustCompile(`^[0-9a-f]+$`)
 
 // dockerTarget is one container, by name. Each Inspect is bounded by
 // timeout (stateTimeout). With pin (the helper), the first successful

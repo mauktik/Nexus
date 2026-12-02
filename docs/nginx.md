@@ -604,7 +604,7 @@ in [verification/nginx-docker-live.md](verification/nginx-docker-live.md).
 | --- | --- | --- |
 | `runtime` | `host` | `docker` |
 | `includeDir` | `""` | Required: the host side of the bind mount, an absolute path. There is no distribution default |
-| `container.name` | `""` | Required: the container's name (an optional leading `/` is ignored) or its ID, 12 to 64 lower-case hex digits |
+| `container.name` | `""` | Required: the container's name (an optional leading `/` is ignored) or its ID: 12 to 64 lower-case hex digits (a shorter unique prefix that the Engine resolves also works) |
 | `container.includeDir` | `""` | Required: where `includeDir` appears inside the container, an absolute, clean path |
 | `container.nginx` | `/usr/sbin/nginx` | The nginx binary inside the container, an absolute, clean path. The official image's is the default |
 | `service` | `nginx` | Not used: the service is `container.name` |
@@ -758,7 +758,7 @@ container:
 | Configuration test | `nginx-not-running` inside the operation, nothing tested |
 | Reload | `nginx-not-running` (422) before any operation exists; a paused container is refused too |
 | Enable, disable, add, update | `dependency-unavailable`, nothing changed |
-| `whatIf` | `dependency-unavailable`, nothing tested |
+| `whatIf` | `nginx-not-running` inside the operation, with `state`; nothing tested |
 
 ### Unsupported setups
 
@@ -794,11 +794,11 @@ on it only when none is queued or running.
 | --- | --- | --- |
 | `nginx-config-invalid` | 422, or inside the operation | `nginx -t` failed. Carries `testOutput`, and `rolledBack` when a change was undone |
 | `nginx-config-unmanaged` | 422 | The site is a symlink, not a regular file, not owned by root, has an invalid name, or is in conflict. Carries `reason` and `fileName` |
-| `nginx-not-running` | 422, or inside the operation | A reload of a stopped nginx. With `runtime: docker`: a reload of a container that is not running (paused included), and inside the operation a configuration test of one. Carries `state` |
+| `nginx-not-running` | 422, or inside the operation | A reload of a stopped nginx. With `runtime: docker`: a reload of a container that is not running (paused included), and inside the operation a configuration test or a `whatIf` of one. Carries `state` |
 | `nginx-reload-failed` | Inside the operation | A reload was rejected or the master exited. Carries `observed`, `rolledBack`, `rollbackReload` and `testOutput` |
 | `conflict` | 409 | `add` or `ifMatch: none` of an existing site, or a stale `ifMatch` |
 | `validation-failed` | 422 | A bad name, content that is not UTF-8, holds a NUL or is too large, or `enabled` on an existing site |
-| `dependency-unavailable` | Inside the operation | A test or an init system call could not run or timed out, a shadow test could not run, nginx's master could not be identified, or nginx did not reach the commanded state. With `runtime: docker`, also a change or a `whatIf` while the container is not running, and a shadow test of a container with an SELinux label. The detail says what, if anything, was changed or rolled back |
+| `dependency-unavailable` | Inside the operation | A test or an init system call could not run or timed out, a shadow test could not run, nginx's master could not be identified, or nginx did not reach the commanded state. With `runtime: docker`, also a change while the container is not running, and a shadow test of a container with an SELinux label. The detail says what, if anything, was changed or rolled back |
 | `outcome-unknown` | Inside the operation | See [above](#what-outcome-unknown-means) |
 
 The [API reference](api.md#schemas) has each problem's schema.

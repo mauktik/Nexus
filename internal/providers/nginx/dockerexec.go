@@ -4,6 +4,7 @@
 package nginx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -68,6 +69,14 @@ func (x execTester) Test(ctx context.Context) (TestOutput, error) {
 		return TestOutput{}, fmt.Errorf("nginx -t did not finish within %s", x.testTimeout)
 	case err != nil:
 		return TestOutput{}, fmt.Errorf("nginx -t could not run in container %s: %w", x.t.ref(), err)
+	}
+	// nginx -t exits 0 or 1. An exit of 126 or 127 with the runtime's own
+	// message, or with no output, is the runtime failing to start the
+	// binary, not an invalid configuration (CR-13): as in host mode, a test
+	// that could not run.
+	if (code == 126 || code == 127) && (len(w.buf) == 0 || bytes.Contains(w.buf, []byte("OCI runtime exec failed"))) {
+		return TestOutput{}, fmt.Errorf("nginx -t could not run in container %s: the runtime could not start %s "+
+			"(exit %d): %s", x.t.ref(), x.nginx, code, strings.TrimSpace(string(validUTF8Prefix(w.buf))))
 	}
 	// A failed write to the log only stops the copy there (capWriter): the
 	// result still has the output, which is what the test reports.
