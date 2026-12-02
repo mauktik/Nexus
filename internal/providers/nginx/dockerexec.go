@@ -138,6 +138,10 @@ func (x execTester) exec(ctx context.Context, arg string, timeout time.Duration,
 		return x.t.eng.ExecCreate(ctx, ref, client.ExecCreateOptions{User: "0", WorkingDir: "/",
 			AttachStdout: true, AttachStderr: true, Env: execEnv(last), Cmd: []string{x.nginx, arg}})
 	})
+	// The Engine calls go to the target's log, the operation log (FR-15);
+	// the tester's own log gets nginx's output.
+	x.t.logf("docker: exec create [%s %s] user 0 in container %s (%s): %s", x.nginx, arg, x.t.ref(), shortID(ref),
+		callOutcome(err))
 	if err != nil {
 		return 0, x.unfinished(ctx, bounded, arg, timeout, fmt.Errorf("exec create: %w", err))
 	}
@@ -183,6 +187,7 @@ func (x execTester) exec(ctx context.Context, arg string, timeout time.Duration,
 		case err != nil:
 			return 0, fmt.Errorf("exec inspect: %w", err)
 		case !ins.Running:
+			x.t.logf("docker: exec inspect %s: nginx %s exited %d", shortID(created.ID), arg, ins.ExitCode)
 			return ins.ExitCode, nil
 		}
 		poll := time.NewTimer(execPoll)

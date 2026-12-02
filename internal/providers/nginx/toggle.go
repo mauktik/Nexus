@@ -167,6 +167,11 @@ func runToggle(ctx context.Context, e env, in helperInput, enable bool) (any, *h
 		return t.result(false, done.FileName, false, "", nil), nil
 	}
 	orig := c.File()
+	if e.docker != nil {
+		if herr := dockerGate(e, "reload"); herr != nil {
+			return nil, herr
+		}
+	}
 
 	running, m, st, herr := resolveMaster(ctx, e, in)
 	if herr != nil {

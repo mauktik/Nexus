@@ -1,30 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Mauktik Gandhi
 // SPDX-License-Identifier: Apache-2.0
 
-// Stub-style: SKIP-only (nginx-docker-runtime)
-//
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-58.
-// Owner work items: 3.2. Each test's body comment is the case's
-// Setup, Steps and Expected; the owning developer writes the
-// test from it once the symbols it names exist and deletes the t.Skip
-// line. An un-skipped passing test is the GREEN signal (test-strategy.md,
-// RED Stub Style).
-//
-// nginx-docker-runtime TC-6 to TC-11 (WI 1.2) are implemented: the docker
-// runtime's settings, its input.json, the helper's docker prefix and the
-// phase 1 fail-closed helper env. TC-10, the phase 1 fail-closed nexusd
-// side, is retired by WI 3.1, whose TC-37 to TC-43 (dockerprovider_test.go)
-// replace it; TC-45 (WI 3.1) extends TC-13 to the real docker reads.
-// TC-12 to TC-16 (WI 1.3)
-// are implemented and stay in force in every later phase: host input.json
-// and shadow.json keep the base's members, and docker mode never reaches the
-// host's init system or nginx.
+// nginx-docker-runtime TC-6 to TC-9 (WI 1.2) are implemented: the docker
+// runtime's settings, its input.json and the helper's docker prefix. TC-10,
+// the phase 1 fail-closed nexusd side, is retired by WI 3.1, whose TC-37 to
+// TC-43 (dockerprovider_test.go) replace it; TC-45 (WI 3.1) extends TC-13 to
+// the real docker reads. TC-11, the phase 1 fail-closed helper env, is
+// retired by WI 3.2, whose newDockerEnv builds the real env (TC-18 step 4,
+// dockerhelper_test.go). TC-12 to TC-16 (WI 1.3) are implemented and stay in
+// force in every later phase: host input.json and shadow.json keep the
+// base's members, and docker mode never reaches the host's init system or
+// nginx. TC-58 (WI 3.2) is permanent: no docker action reaches a host-only
+// component, and none sends an Engine kill.
 
 package nginx
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -34,6 +30,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -52,9 +49,6 @@ import (
 	"github.com/mauktik/nexus/internal/svcctl"
 	"github.com/mauktik/nexus/internal/svcctl/svcctltest"
 )
-
-// dockerReason is the phase 1 refusal of every docker-mode path (FR-12).
-const dockerReason = "runtime: docker is not yet supported by this nexusd"
 
 // dockerSection configures runtime docker over the defaults, with the given
 // container nginx and host includeDir.
@@ -308,10 +302,13 @@ func TestRunActionDockerPrefix(t *testing.T) {
 				t.Fatal(err)
 			}
 			builds, closes, tests := 0, 0, 0
+			var svcCalls atomic.Int64
 			build := func(helperInput, io.Writer) (env, error) {
 				builds++
-				return env{nginx: recordingTester{&tests}, shadow: failShadow{t}, svc: noController{init: dockerInit,
-					err: errors.New("no service control here")}, out: io.Discard,
+				// The service control reports the container running: the docker
+				// test reads its state first (OQ-1, WI 3.2).
+				return env{nginx: recordingTester{&tests}, shadow: failShadow{t}, svc: countingController{&svcCalls},
+					out:    io.Discard,
 					docker: &dockerEnv{unsupported: func(string) string { return "" }, close: func() { closes++ }}}, nil
 			}
 			out, herr := runAction(context.Background(), dir, io.Discard, build)
@@ -353,47 +350,6 @@ type failShadow struct{ t *testing.T }
 func (f failShadow) Test(context.Context, string, string) (TestOutput, error) {
 	f.t.Error("the shadow tester was called")
 	return TestOutput{}, errors.New("failShadow")
-}
-
-// nginx-docker-runtime TC-11: Phase 1 helper docker env fails closed
-// Owner WI 1.2. Type: unit. Requirements: FR-12, FR-14.
-func TestPhase1DockerEnvFailsClosed(t *testing.T) {
-	in := helperInput{OperationID: "op-1", Action: "docker:test", Runtime: "docker", InitSystem: "docker",
-		Nginx: "/usr/sbin/nginx", DockerSocket: "/tmp/ng/d.sock",
-		Container: &containerInput{Name: "nginx", IncludeDir: "/etc/nginx/conf.d", Nginx: "/usr/sbin/nginx"},
-		Settings:  snapshot(effectiveSettings(config.Default().Providers.Nginx.Settings, alpine.OS))}
-	e, err := newDockerEnv(in, io.Discard)
-	if err != nil {
-		t.Fatalf("newDockerEnv: %v", err)
-	}
-	if e.docker == nil {
-		t.Fatal("newDockerEnv built no docker env")
-	}
-	defer e.docker.close()
-	ctx := context.Background()
-
-	wantRefused := func(what string, err error) {
-		t.Helper()
-		if err == nil || !strings.Contains(err.Error(), dockerReason) {
-			t.Errorf("%s = %v, want an error containing %q", what, err, dockerReason)
-		}
-	}
-	_, err = e.svc.Status(ctx, "nginx")
-	wantRefused("svc.Status", err)
-	_, err = e.svc.Do(ctx, svcctl.Start, "nginx")
-	wantRefused("svc.Do(start)", err)
-	_, err = e.nginx.Test(ctx)
-	wantRefused("nginx.Test", err)
-	_, err = e.shadow.Test(ctx, "a.conf", "/nonexistent/candidate")
-	wantRefused("shadow.Test", err)
-	if e.svc.Init() != dockerInit {
-		t.Errorf("svc.Init() = %q, want %q", e.svc.Init(), dockerInit)
-	}
-	for _, f := range []string{"reload", "shadow"} {
-		if got := e.docker.unsupported(f); got == "" {
-			t.Errorf("unsupported(%q) is empty, want a refusal", f)
-		}
-	}
 }
 
 // The pre-feature input.json members, typed from helperInput and
@@ -963,22 +919,130 @@ func TestDockerModeNeverCallsHostNexusdRealPaths(t *testing.T) {
 
 // nginx-docker-runtime TC-58: No docker action ever calls a host-only component
 // Owner WI 3.2 (permanent; the 4.2 and 5.3 developers keep it green as gates lift). Type:
-// integration. Requirements: FR-12, FR-14, CON-4.
+// integration. Requirements: FR-12, FR-14, CON-4 (as amended).
 func TestDockerActionsNeverCallHost(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-58 (WI 3.2)")
+	hostRoot := t.TempDir()
+	hostNginx := filepath.Join(hostRoot, "nginx")
+	hostInc := filepath.Join(hostRoot, "conf.d")
+	emptyDir(t, hostInc)
+	installFakeNginx(t, hostNginx, fakeDirs(t, hostRoot, hostInc))
+	var calls atomic.Int64
+	r := newDockerRig(t, func(o *Options) {
+		o.Services = countingController{&calls}
+		o.Nginx = hostNginx
+	}, nil)
+	setManagedUID(t, uint32(os.Getuid()))
+	writeTree(t, r.inc, map[string]string{"a.conf": validSite, "b.conf.disabled": validSite})
+	ifMatch := func(file string) string {
+		b, err := os.ReadFile(filepath.Join(r.inc, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+	enabled := true
+	type step struct {
+		name    string
+		prepare func(r *provider.Run) error
+	}
+	bare := func(action string) step {
+		return step{action, func(run *provider.Run) error { _, err := r.p.prepare(action, helperInput{}, run); return err }}
+	}
+	named := func(action, name string) step {
+		return step{action + " " + name, func(run *provider.Run) error {
+			_, err := r.p.prepare(action, helperInput{Name: name}, run)
+			return err
+		}}
+	}
+	write := func(name, action string, req func() writeRequest) step {
+		return step{name, func(run *provider.Run) error {
+			_, err := r.p.prepareWrite(action, req(), run)
+			return err
+		}}
+	}
+	steps := []step{
+		bare(actionTest), bare(actionReload), named(actionEnable, "b"), named(actionDisable, "a"),
+		named(actionEnable, "a"),
+		write("add whatIf", actionAdd, func() writeRequest {
+			return writeRequest{Name: "c", Content: validSite, Create: true, Enabled: &enabled, WhatIf: true}
+		}),
+		write("update whatIf", actionUpdate, func() writeRequest {
+			return writeRequest{Name: "a", Content: validSite, IfMatch: ifMatch("a.conf"), WhatIf: true}
+		}),
+		write("update enabled", actionUpdate, func() writeRequest {
+			return writeRequest{Name: "a", Content: validSite + "# 2\n", IfMatch: ifMatch("a.conf")}
+		}),
+		write("update disabled", actionUpdate, func() writeRequest {
+			return writeRequest{Name: "b", Content: validSite + "# 2\n", IfMatch: ifMatch("b.conf.disabled")}
+		}),
+		bare(actionStart), bare(actionRestart), bare(actionStop),
+	}
+	built := 0
+	build := func(in helperInput, out io.Writer) (env, error) {
+		e, err := newEnv(in, out)
+		if err != nil {
+			return e, err
+		}
+		built++
+		if e.docker == nil {
+			t.Errorf("newEnv built no docker env for %s", in.Action)
+		}
+		if _, ok := e.svc.(dockerController); !ok {
+			t.Errorf("%s: the env's service control is %T; want the docker controller", in.Action, e.svc)
+		}
+		if _, ok := e.nginx.(execTester); !ok {
+			t.Errorf("%s: the env's tester is %T; want the exec tester", in.Action, e.nginx)
+		}
+		return e, nil
+	}
+	n := 0
+	for _, pass := range []string{"running", "stopped"} {
+		if pass == "stopped" {
+			r.f.stopFake()
+		}
+		for _, s := range steps {
+			n++
+			id := fmt.Sprintf("op-%d", n)
+			if err := s.prepare(provider.NewRun(id, nil)); err != nil {
+				t.Fatalf("%s %s: prepare: %v", pass, s.name, err)
+			}
+			var out bytes.Buffer
+			if code := runHelper(context.Background(), filepath.Join(r.opsDir, id), &out, io.Discard, build); code != 0 {
+				t.Fatalf("%s %s: runHelper exited %d\n%s", pass, s.name, code, out.String())
+			}
+			var res helperResult
+			if ok, err := readJSON(filepath.Join(r.opsDir, id), resultFile, &res); !ok || err != nil {
+				t.Fatalf("%s %s: result.json: %v, %v", pass, s.name, ok, err)
+			}
+			t.Logf("%s %s: error %+v", pass, s.name, res.Error)
+		}
+	}
+	if built != n {
+		t.Errorf("%d envs built for %d actions", built, n)
+	}
 
-	// Setup:
-	//   - A wrapped `newDockerEnv` env.
-	//   - A host `lcTester` and a host `ShadowTester` that fail the test when called, made reachable
-	//     by injecting them into a fixture that would use them if a branch fell through.
-	//   - `Options.Services` counting, and a recording fakenginx at the host `nginx` path.
-	// Steps:
-	//   1. Run all 9 docker actions with the fake running.
-	//   2. Run them again with it stopped, including `whatIf` and writes to both enabled and disabled
-	//     targets.
-	// Expected:
-	//   - No host component is called, and the counter is 0.
-	//   - The host fakenginx call log is empty.
-	//   - Every exec the fake recorded has `Cmd` in `{[nginx,-t],[nginx,-v]}`, and every kill signal
-	//     is `HUP`. The fake's `denied` log is empty (CON-4, OOS-1).
+	if c := calls.Load(); c != 0 {
+		t.Errorf("the host init-system controller was called %d times; want 0", c)
+	}
+	if c := readFakeCalls(t, hostNginx); len(c) != 0 {
+		t.Errorf("the host nginx was run: %+v", c)
+	}
+	for _, c := range r.f.Calls() {
+		switch {
+		case strings.HasSuffix(c.Path, "/kill"):
+			t.Errorf("an Engine kill: %s?%s (CON-4 as amended, D-15)", callLine(c), c.Query.Encode())
+		case c.Method == http.MethodPost && strings.HasSuffix(c.Path, "/exec"):
+			var req struct{ Cmd []string }
+			if err := json.Unmarshal(c.Body, &req); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(req.Cmd, []string{DefaultNginx, "-t"}) && !slices.Equal(req.Cmd, []string{DefaultNginx, "-v"}) {
+				t.Errorf("an exec of %q; want only [nginx -t] or [nginx -v]", req.Cmd)
+			}
+		}
+	}
+	if d := r.f.Denied(); len(d) != 0 {
+		t.Errorf("the fake denied %d calls: %+v", len(d), d)
+	}
 }

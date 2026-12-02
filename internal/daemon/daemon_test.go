@@ -598,3 +598,115 @@ func TestNotifierSendsDatagrams(t *testing.T) {
 		t.Error("vsock address accepted, want an unsupported error")
 	}
 }
+
+// fakeDockerEngine is the least of the Docker Engine API the nginx
+// provider's capability check reaches before it needs a container: the
+// ping and the info answer of a rootful Engine. Any other path is a 404 in
+// the Engine's error shape, as for a container that does not exist.
+func fakeDockerEngine(t *testing.T, socket string) {
+	t.Helper()
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versioned := regexp.MustCompile(`^/v1\.[0-9]+(/.*)$`)
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter,
+		r *http.Request) {
+		w.Header().Set("Api-Version", "1.53")
+		path := r.URL.Path
+		if m := versioned.FindStringSubmatch(path); m != nil {
+			path = m[1]
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch path {
+		case "/_ping":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, "OK")
+		case "/info":
+			_, _ = io.WriteString(w, `{"ServerVersion":"29.2.1","SecurityOptions":["name=seccomp,profile=builtin"]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"No such container: nginx"}`)
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+}
+
+// nginx-docker-runtime TC-46: The daemon wires the docker provider's socket into nginx, with the
+// docker provider disabled
+// Owner WI 3.1 (written with WI 3.2). Type: integration. Requirements: FR-3, ASM-8 (OQ-2), A-24.
+func TestNginxDockerSocketFromDockerSection(t *testing.T) {
+	// A short directory: a Unix socket path has a small limit.
+	dir, err := os.MkdirTemp("/tmp", "ngd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "alt.sock")
+	inc := filepath.Join(dir, "conf.d")
+	if err := os.Mkdir(inc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "nexusd.yaml")
+	listen := freePort(t)
+	body := fmt.Sprintf("host: {name: daemon-test}\nlisten: [%q]\ntls: {mode: off}\nproviders:\n"+
+		"  docker: {enabled: false, socket: %q}\n"+
+		"  nginx:\n    enabled: true\n    runtime: docker\n    includeDir: %q\n"+
+		"    container: {name: nginx, includeDir: /etc/nginx/conf.d}\n", listen, sock, inc)
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	tok, _, err := auth.Create(stateDir, auth.CreateRequest{Name: "tc-46", Scopes: []string{"nginx:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := startInProcessIn(t, cfgPath, stateDir) // the built-in providers
+	nginxCap := func() apitypes.ProviderCapability {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, "http://"+listen+"/v1/capabilities", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var caps apitypes.Capabilities
+		if err := json.NewDecoder(resp.Body).Decode(&caps); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range caps.Providers {
+			if p.Name == "nginx" {
+				return p
+			}
+		}
+		t.Fatalf("no nginx capability in %+v", caps.Providers)
+		return apitypes.ProviderCapability{}
+	}
+
+	c := nginxCap()
+	if c.Status != apitypes.ProviderUnavailable || !strings.Contains(c.Reason, sock) ||
+		strings.Contains(c.Reason, "/run/docker.sock") {
+		t.Fatalf("nginx %s %q; want unavailable naming %s, the docker section's socket, not /run/docker.sock",
+			c.Status, c.Reason, sock)
+	}
+	before := c.Reason
+	t.Logf("before: nginx %s %q", c.Status, c.Reason)
+
+	// The socket now answers: a reload's preflight reaches the next item.
+	fakeDockerEngine(t, sock)
+	n := r.logs.count("configuration reloaded")
+	r.signal(t, syscall.SIGHUP)
+	eventually(t, 10*time.Second, "the reload", func() bool { return r.logs.count("configuration reloaded") > n })
+	c = nginxCap()
+	t.Logf("after: nginx %s %q", c.Status, c.Reason)
+	if c.Reason == before || c.Status == apitypes.ProviderUnavailable && !strings.Contains(c.Reason,
+		"container nginx does not exist on the Docker Engine at "+sock) {
+		t.Errorf("after the reload nginx is %s %q; want the next failing item (no container nginx at %s), "+
+			"not %q", c.Status, c.Reason, sock, before)
+	}
+}

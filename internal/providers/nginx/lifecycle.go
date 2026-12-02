@@ -159,6 +159,10 @@ func runStart(ctx context.Context, e env, in helperInput) (any, *helperError) {
 		say(e.out, "nginx-op: %s is already running; nothing to do", service)
 		return serviceResult(false, st, "", nil), nil
 	}
+	if e.docker != nil {
+		skipPretest(e, service, st)
+		return converge(ctx, e, in, svcctl.Start, svcctl.Running, st.State, "")
+	}
 	t, herr := pretest(ctx, e, in)
 	if herr != nil {
 		return nil, herr
@@ -186,6 +190,18 @@ func runStop(ctx context.Context, e env, in helperInput) (any, *helperError) {
 // never taken down for a configuration it cannot load, and from any state,
 // stopped included, it ends running.
 func runRestart(ctx context.Context, e env, in helperInput) (any, *helperError) {
+	if e.docker != nil {
+		// nginx -t runs only inside the running container: a container that
+		// is not running is started, untested, as start does (OQ-1).
+		st, herr := serviceStatus(ctx, e, in.Settings.Service)
+		if herr != nil {
+			return nil, herr
+		}
+		if st.State != svcctl.Running {
+			skipPretest(e, in.Settings.Service, st)
+			return converge(ctx, e, in, svcctl.Start, svcctl.Running, st.State, "")
+		}
+	}
 	t, herr := pretest(ctx, e, in)
 	if herr != nil {
 		return nil, herr
@@ -214,6 +230,9 @@ func converge(ctx context.Context, e env, in helperInput, action svcctl.Action, 
 	logInit(e, action, res)
 	st, herr := awaitState(ctx, e, in, action, want, res)
 	if herr != nil {
+		if e.docker != nil {
+			herr = withLogTail(ctx, e, herr)
+		}
 		return nil, herr
 	}
 	// A stop of a failed unit that leaves it failed changed nothing.
@@ -228,6 +247,9 @@ func converge(ctx context.Context, e env, in helperInput, action svcctl.Action, 
 // outcome-unknown.
 func awaitState(ctx context.Context, e env, in helperInput, action svcctl.Action, want svcctl.State,
 	res svcctl.Result) (svcctl.Status, *helperError) {
+	if e.docker != nil {
+		return awaitStateDocker(ctx, e, in, action, want, res)
+	}
 	service, timeout := in.Settings.Service, in.Settings.StateTimeout
 	deadline := time.Now().Add(timeout)
 	for {
@@ -318,6 +340,11 @@ func initClause(e env, action svcctl.Action, res svcctl.Result) string {
 // reloaded until the master is identified, and nothing is reloaded until
 // nginx -t passed.
 func runReload(ctx context.Context, e env, in helperInput) (any, *helperError) {
+	if e.docker != nil {
+		if herr := dockerGate(e, "reload"); herr != nil {
+			return nil, herr
+		}
+	}
 	running, m, st, herr := resolveMaster(ctx, e, in)
 	if herr != nil {
 		return nil, herr

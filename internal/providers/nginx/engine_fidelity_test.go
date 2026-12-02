@@ -386,9 +386,7 @@ func TestNewEngineUsesSharedConstruction(t *testing.T) {
 				}
 			}()
 			if err == nil {
-				// WI 1.2's fail-closed env builds no client yet; WI 3.2's
-				// newDockerEnv builds one and must then fail here.
-				t.Skip("newDockerEnv builds no Engine client until WI 3.2; its failure text is checked from then")
+				t.Fatalf("newDockerEnv(%q) built an env; want newEngine's error", s)
 			}
 			_, want := newEngine(s)
 			if err.Error() != want.Error() {
