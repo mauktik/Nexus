@@ -654,13 +654,10 @@ func TestDockerStop(t *testing.T) {
 		if res.Changed || res.State != string(svcctl.Failed) || res.MainPID != nil {
 			t.Errorf("result %+v; want unchanged and failed", res)
 		}
-		// Stop of a failed container goes through the host's converge, as on
-		// the host (Data Flow 4: "as host"): the Engine answers 304 and
-		// nothing changes.
-		for _, c := range r.f.mutating() {
-			if !strings.HasSuffix(c.Path, "/stop") {
-				t.Errorf("mutating call %s; want none but a no-op stop", callLine(c))
-			}
+		// TC-53: an exited container is not stopped again, so no Engine call
+		// mutates anything.
+		if m := r.f.mutating(); len(m) != 0 {
+			t.Errorf("mutating calls %v; want none", m)
 		}
 		if st, _, _ := fakeState(r.f); st != "exited" {
 			t.Errorf("the container is %s; want still exited", st)
@@ -767,6 +764,41 @@ func TestDockerOperationLog(t *testing.T) {
 			t.Errorf("the Engine call %s carries the site's content", callLine(c))
 		}
 	}
+
+	// The audit records of the same two operations through a real ops server.
+	df, _, _, _, tune := dockerOpsFixture(t, "server {\n    listen 8181;\n    # "+marker+"\n}\n")
+	s := startOps(t, df, tune)
+	tok, _, err := auth.Create(filepath.Dir(s.opsDir), auth.CreateRequest{Name: "writer",
+		Scopes: []string{spec.ReadScope, spec.WriteScope}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.token = tok
+	testOp := s.wait(s.startTest().ID, 30*time.Second)
+	code, b := s.do(http.MethodPost, "/providers/nginx/actions/restart", strings.NewReader("{}"))
+	if code != http.StatusAccepted {
+		t.Fatalf("POST actions/restart = %d %s, want 202", code, b)
+	}
+	var rop apitypes.Operation
+	if err := json.Unmarshal(b, &rop); err != nil {
+		t.Fatal(err)
+	}
+	restartOp := s.wait(rop.ID, 60*time.Second)
+	if testOp.Status != apitypes.StatusSucceeded || restartOp.Status != apitypes.StatusSucceeded {
+		t.Fatalf("test %s, restart %s; want both succeeded", testOp.Status, restartOp.Status)
+	}
+	n := 0
+	for _, action := range []string{spec.Test.Op().ID, spec.Restart.Op().ID} {
+		for _, rec := range s.auditRecords(action) {
+			n++
+			if j, err := json.Marshal(rec); err != nil || strings.Contains(string(j), marker) {
+				t.Errorf("audit record %s (%v) holds the site's content", j, err)
+			}
+		}
+	}
+	if n == 0 {
+		t.Error("no audit records were read")
+	}
 }
 
 // auditShape is an audit record without what differs between two runs of
@@ -838,6 +870,42 @@ func laneRun(t *testing.T, f *fixture, tune func(*config.NginxConfig), fifo stri
 	return s.auditRecords(spec.Test.Op().ID), s.auditRecords(spec.Restart.Op().ID), restartOp
 }
 
+// dockerOpsFixture is a docker-mode provider over a fake Engine whose exec
+// hook runs fakenginx, with one site holding site. tune puts a config in
+// docker mode, for startOps.
+func dockerOpsFixture(t *testing.T, site string) (df *fixture, fe *fakeEngine, bin string, c fakeConfig,
+	tune func(*config.NginxConfig)) {
+	t.Helper()
+	fe = newFakeEngine(t)
+	root := t.TempDir()
+	inc := filepath.Join(root, "conf.d")
+	emptyDir(t, inc)
+	writeTree(t, inc, map[string]string{"a.conf": site})
+	bin = filepath.Join(root, "nginx")
+	c = fakeDirs(t, root, inc)
+	installFakeNginx(t, bin, c)
+	fe.useFakeNginx(bin)
+	fe.start()
+	plat := ubuntu
+	df = &fixture{dir: inc, nginx: bin}
+	df.p = New(Options{Host: "h1", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), Platform: &plat,
+		Detach: detachAvailable, Nginx: bin, Preflight: enabledStatus, DockerSocket: func() string { return fe.socket }})
+	tune = func(c *config.NginxConfig) {
+		c.Runtime = config.NginxRuntimeDocker
+		c.Container = config.NginxContainerConfig{Name: "nginx", IncludeDir: "/etc/nginx/conf.d", Nginx: DefaultNginx}
+	}
+	if err := df.p.Configure(func(into any) error {
+		if err := df.decode(into); err != nil {
+			return err
+		}
+		tune(into.(*config.NginxConfig))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return df, fe, bin, c, tune
+}
+
 // nginx-docker-runtime TC-57: Docker operations share the nginx lane and are audited as host
 // operations are
 // Owner WI 3.2. Type: integration. Requirements: FR-15.
@@ -857,34 +925,8 @@ func TestDockerOneLaneAndAudit(t *testing.T) {
 
 	// Docker mode: the container's nginx is fakenginx, run by the fake's
 	// exec hook, and the helper is the real nexusd nginx-op.
-	fe := newFakeEngine(t)
-	root := t.TempDir()
-	inc := filepath.Join(root, "conf.d")
-	emptyDir(t, inc)
-	writeTree(t, inc, map[string]string{"a.conf": "server {}\n"})
-	bin := filepath.Join(root, "nginx")
-	c := fakeDirs(t, root, inc)
-	installFakeNginx(t, bin, c)
-	fe.useFakeNginx(bin)
-	fe.start()
+	df, fe, bin, c, tune := dockerOpsFixture(t, "server {}\n")
 	fifo := block(t, bin, c)
-	plat := ubuntu
-	df := &fixture{dir: inc, nginx: bin}
-	df.p = New(Options{Host: "h1", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), Platform: &plat,
-		Detach: detachAvailable, Nginx: bin, Preflight: enabledStatus, DockerSocket: func() string { return fe.socket }})
-	tune := func(c *config.NginxConfig) {
-		c.Runtime = config.NginxRuntimeDocker
-		c.Container = config.NginxContainerConfig{Name: "nginx", IncludeDir: "/etc/nginx/conf.d", Nginx: DefaultNginx}
-	}
-	if err := df.p.Configure(func(into any) error {
-		if err := df.decode(into); err != nil {
-			return err
-		}
-		tune(into.(*config.NginxConfig))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 	restarts := func() int { return len(posts(fe, "/restart")) }
 	dTest, dRestart, op := laneRun(t, df, tune, fifo, blockedOn(bin), restarts)
 	if op.Status != apitypes.StatusSucceeded {
@@ -1235,8 +1277,10 @@ func TestDockerHelperHungEngine(t *testing.T) {
 		before := treeHashes(t, r.inc)
 		h := r.run(actionStart, nil, nil)
 		d := h.failed(t, problem.DependencyUnavailable)
-		if !strings.Contains(d, "nothing was changed") {
-			t.Errorf("detail %q; want nothing changed", d)
+		for _, want := range []string{"did not complete", "nothing was changed"} {
+			if !strings.Contains(d, want) {
+				t.Errorf("detail %q; want %q", d, want)
+			}
 		}
 		if took := h.ended.Sub(h.began); took > r.state+boundSlack {
 			t.Errorf("took %s; want at most %s", took, r.state+boundSlack)

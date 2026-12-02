@@ -107,6 +107,11 @@ func (e *helperError) with(key string, v any) *helperError {
 func serviceStatus(ctx context.Context, e env, service string) (svcctl.Status, *helperError) {
 	st, err := e.svc.Status(ctx, service)
 	if err != nil {
+		if e.docker != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			// A hung Engine: the read did not complete (TC-ERR19). The host text below is unchanged.
+			return st, failure(problem.DependencyUnavailable, "reading the state of service %s from %s did not "+
+				"complete: %v; nothing was changed", service, e.svc.Init(), err)
+		}
 		return st, failure(problem.DependencyUnavailable, "the state of service %s cannot be read from %s: %v; "+
 			"nothing was changed", service, e.svc.Init(), err)
 	}
@@ -181,6 +186,11 @@ func runStop(ctx context.Context, e env, in helperInput) (any, *helperError) {
 	}
 	if st.State == svcctl.Stopped {
 		say(e.out, "nginx-op: %s is already stopped; nothing to do", service)
+		return serviceResult(false, st, "", nil), nil
+	}
+	if e.docker != nil && st.State == svcctl.Failed {
+		// An exited container has nothing to stop: no Engine call (TC-53).
+		say(e.out, "nginx-op: container %s has already exited (%s); nothing to do", service, st.Raw)
 		return serviceResult(false, st, "", nil), nil
 	}
 	return converge(ctx, e, in, svcctl.Stop, svcctl.Stopped, st.State, "")
