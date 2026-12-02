@@ -218,7 +218,105 @@ is validated, and scripts are defined only in the root-owned configuration
 file. That limits what a token can request, not what the requested work can
 do once it runs. For nginx, the service and the include directory come
 only from the configuration file and the binary is fixed at
-`/usr/sbin/nginx`; a request names a site and its content, never a path.
+`/usr/sbin/nginx` (with `runtime: docker`, the container and
+`container.nginx` inside it come from the configuration file too); a
+request names a site and its content, never a path.
+
+## nginx in Docker: the shadow test
+
+A `whatIf`, and a write to a disabled site, run a
+[shadow test inside the container](nginx.md#shadow-tests-with-runtime-docker). The
+binary it runs comes from the container, so this is what that test can
+reach.
+
+### How it runs
+
+The shadow test runs the binary at `container.nginx`, from the container's
+current filesystem, writable layer included, as uid 0 in the init user
+namespace: docker mode is rootful only. It runs in the container's mount
+(a private copy), network, UTS, IPC and PID namespaces and in the
+container's cgroup. It has the container's capability bounding set,
+`no_new_privs`, and the container's AppArmor profile when it has one. It
+does not run under Docker's seccomp profile: a fixed deny filter is
+applied instead.
+
+### What confines it
+
+These are the same as `docker exec`:
+
+- signals reach only the container's own processes;
+- System V IPC and POSIX message queues are the container's;
+- `/proc` is the container's own, with Docker's masked and read-only
+  paths, and lists only the container's processes;
+- the container's device rules, pids limit and memory limit apply, so a
+  host block device node cannot be opened even when the container can
+  make one;
+- it never holds a capability the container lacks.
+
+Beyond `docker exec`:
+
+- `no_new_privs` is always set;
+- the filter denies the kernel keyring calls (`keyctl`, `add_key`,
+  `request_key`), new namespaces (`unshare` and `clone` with namespace
+  flags, and `clone3`), `userfaultfd`, `perf_event_open`, `bpf`,
+  `io_uring` and non-default `personality` values, even where the
+  container's own profile would allow them;
+- no host file descriptor crosses: only stdin, stdout and stderr.
+
+### What remains
+
+1. **seccomp.** The container's own seccomp profile is not applied.
+   Docker's default profile is an allowlist, and the syscalls it omits
+   that the filter does not deny stay reachable, as far as the container's
+   capabilities allow. Most of them need a capability a default container
+   lacks, are obsolete, or affect only the calling process. A container
+   with a stricter custom profile (`--security-opt seccomp=…`) gets only
+   the filter. A container run `seccomp=unconfined` gets the filter, which
+   is stricter.
+2. **SELinux.** Containers with an SELinux label are refused: the test
+   fails with `dependency-unavailable`, nothing tested.
+3. **AppArmor.** It is applied only when the container has a profile, and
+   the test fails if that profile is not loaded.
+4. **cgroup namespace.** It is not joined, so the test's nginx reads its
+   cgroup as the host's path for the container's cgroup.
+5. **Parentage.** The test's nginx is the child of a host-namespace
+   `nexusd` process, and it has no death signal of its own: Go cannot give
+   one to a child born in another PID namespace. While the operation's
+   helper runs, every end of the test kills nginx's process group, so
+   nothing outlives the test. That includes a timeout, a cancel, and the
+   `nexusd` child dying. If the helper itself is killed without a
+   `SIGTERM` (`SIGKILL`, the OOM killer, a crash), its `nexusd` child
+   receives `SIGTERM` as its death signal, kills the test's nginx, reaps
+   it, and exits. The test's nginx outlives the test only when both
+   `nexusd` processes die without that handler running: both killed by
+   `SIGKILL` at once, the OOM killer taking both, or a kill of the whole
+   process tree. It then runs to its own end. It stays in the container's
+   PID namespace and cgroup, under the container's limits, and the
+   container's stop kills it. The host's init reaps it, not the
+   container's init, and inside the container its parent PID reads 0.
+6. **Visibility.** While the test runs, the container's root processes
+   can see the test's nginx, its `/proc/<pid>/root` (the candidate and the
+   include-directory copy) and its memory, as they can see a
+   `docker exec nginx -t`: all of it is visible inside the container. For
+   a `whatIf` that is never applied, the candidate's content is exposed to
+   the container for the length of the test.
+7. **Cgroup membership of the helper's child.** The `nexusd` child that
+   starts the test's nginx moves into the container's cgroup first. Its
+   threads count toward the container's pids limit and its later memory
+   toward the memory limit, and stopping the container kills it, which
+   ends the test as "could not run".
+
+### The trust it needs
+
+So the trust a docker shadow test needs is the container's own. A
+compromised container, or a replaced binary in its writable layer, reaches
+through a `whatIf` only what its own root processes reach. The exceptions
+are item 1's seccomp gap and item 6's sight of a candidate that might
+never be applied. It cannot signal host processes, use host IPC or
+keyrings, open host block devices, or escape its limits.
+
+With the host runtime the shadow test is unchanged: it runs the host's own
+nginx at `/usr/sbin/nginx`, in a private mount namespace on the host.
 
 ## Services and reboot
 

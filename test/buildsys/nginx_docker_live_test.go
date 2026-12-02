@@ -138,17 +138,8 @@ func TestNginxDockerDocsPart1(t *testing.T) {
 		"/srv/nginx", "/etc/nginx", "/srv/nginx/conf.d", "/etc/nginx/conf.d",
 		"stop grace", "StopTimeout", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "initSystem: docker",
 		"nginx-not-running", "rootless", "userns-remap", "not supported", "nexus container")
-	// While Phase 5 is open, whatIf is "not yet supported" in docker mode;
-	// TC-86 retires this. TC-72 retired reload and enabled-site changes.
-	for _, w := range []string{"whatIf"} {
-		found := false
-		for _, l := range strings.Split(sec, "\n") {
-			found = found || strings.Contains(l, "not yet supported") && strings.Contains(l, w)
-		}
-		if !found {
-			t.Errorf(`the docker section has no line saying %s is "not yet supported"`, w)
-		}
-	}
+	// The interim "not yet supported" lines are gone: TC-72 retired reload
+	// and enabled-site changes, and TC-86 retires whatIf and disabled sites.
 	if !strings.Contains(sec, "PID 1") && !strings.Contains(sec, "main process") {
 		t.Error(`the docker section does not say nginx must be the container's main process (OOS-4)`)
 	}
@@ -381,12 +372,14 @@ func TestNginxDockerDocsPart2(t *testing.T) {
 // nginx-docker-runtime TC-86: docs describe the docker shadow test and its security boundary
 // Owner WI 5.4. Type: unit. Requirements: FR-16, OQ-3 (revised) (D-13, A-42; reviews F27, F28).
 func TestNginxDockerDocsPart3(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-86 (WI 5.4)")
-
 	doc := readDoc(t, "docs/nginx.md")
-	requireAll(t, `docs/nginx.md "Validation: live and shadow tests"`, section(doc, "Validation: live and shadow tests"),
+	val := section(doc, "Validation: live and shadow tests")
+	requireAll(t, `docs/nginx.md "Validation: live and shadow tests"`, val,
 		"mount, network, UTS, IPC and PID namespaces", "docker exec", "user namespace", "private copy",
-		"tmpfs", "container.includeDir", "cgroup", "/proc", "resolv")
+		"tmpfs", "container.includeDir", "cgroup", "/proc", "resolv",
+		"its own child", "container's own `/proc`", "same directory", "briefly a process of the container",
+		// NFR-1: host mode's shadow test is unchanged.
+		"host's own nginx", "unchanged")
 	// WI 5.4's four parts (D-13; reviews F27, F28): how it runs, what
 	// confines it, what remains (A-42's seven items), and that the trust
 	// needed is the container's own.
@@ -398,26 +391,39 @@ func TestNginxDockerDocsPart3(t *testing.T) {
 		"keyctl", "add_key", "request_key", "clone3", "userfaultfd", "perf_event_open", "bpf", "io_uring", "personality",
 		"stdin, stdout and stderr",
 		// What remains: the seven residuals.
-		"SELinux", "cgroup namespace", "/proc/<pid>/root", "visible",
+		"SELinux", "are refused", "cgroup namespace", "/proc/<pid>/root", "visible", "pids limit",
+		// Item 5, parentage, as A-42 item 5 was reworded after WI 1.4 with
+		// the A-50 fallback.
+		"no death signal of its own", "another PID namespace", "process group", "nothing outlives the test",
+		"without a `SIGTERM`", "OOM killer", "receives `SIGTERM`", "both `nexusd` processes die",
+		"runs to its own end", "the container's stop kills it", "host's init reaps it, not the container's init",
+		"parent PID reads 0",
 		// The trust sentence.
 		"container's own",
 	}
-	// D-12's text, which D-13 replaced: none of it may remain.
-	d12Text := []string{"minimal /proc", "minimal `/proc`", "read-only tmpfs", "already implies", "not to be malicious",
-		"shadowCapAllow"}
+	// D-12's text, which D-13 replaced, and the parentage claims WI 1.4
+	// falsified: none of it may remain.
+	staleText := []string{"minimal /proc", "minimal `/proc`", "read-only tmpfs", "already implies",
+		"not to be malicious", "shadowCapAllow", "four capabilities", "container's init reaps",
+		"always dies with its parent", "dies with its parent"}
 	for _, d := range []struct{ name, text string }{
 		{`docs/nginx.md "Security"`, section(doc, "Security")},
 		{"docs/security.md", readDoc(t, "docs/security.md")},
 	} {
 		requireAll(t, d.name, d.text, secText...)
-		for _, old := range d12Text {
-			if strings.Contains(d.text, old) {
-				t.Errorf("%s still holds D-12's text %q (D-13 replaced it)", d.name, old)
+		folded := oneLine(d.text)
+		for _, old := range staleText {
+			if strings.Contains(folded, old) {
+				t.Errorf("%s still holds the replaced text %q (D-13, A-50)", d.name, old)
 			}
 		}
 	}
-	if strings.Contains(section(doc, "Running nginx in Docker"), "not yet supported") {
-		t.Error(`the docker section of docs/nginx.md still says "not yet supported"`)
+	// Every docker operation ships: the phrase is gone from the whole page,
+	// the Problem types table included.
+	for _, l := range strings.Split(doc, "\n") {
+		if strings.Contains(l, "not yet supported") {
+			t.Errorf(`docs/nginx.md still says "not yet supported": %.120s`, l)
+		}
 	}
 }
 

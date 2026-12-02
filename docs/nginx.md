@@ -54,7 +54,8 @@ When one of these is missing the provider reports `unavailable` in
 
 `nexusd` also runs as root, as installed. The provider does not check this
 up front, but the shadow test (used for whatIf and for writes to disabled
-sites) needs root to make its private mount namespace; without it those
+sites) needs root to make its private mount namespace, and with
+`runtime: docker` to join the container's namespaces; without it those
 operations fail with `dependency-unavailable`. The check is repeated on each call, so installing
 nginx after `nexusd` started is noticed without a restart.
 
@@ -341,9 +342,11 @@ stale `ifMatch` or an unmanaged site.
 The helper picks the test by the target:
 
 - **An enabled target** (an enabled site, or a new site created enabled)
-  gets a live `nginx -t` after the write, against the host's whole
-  configuration with the new file in place. The rollback undoes the write
-  if it fails.
+  gets a live `nginx -t` after the write, against the whole configuration
+  with the new file in place: the host's, or with `runtime: docker` the
+  container's, by Engine exec (see
+  [The configuration test in the container](#the-configuration-test-in-the-container)).
+  The rollback undoes the write if it fails.
 - **A disabled target, and every `whatIf`,** get a **shadow test**. The
   live include directory never holds the candidate under a name nginx
   includes. The helper starts a child in a private mount namespace of its
@@ -354,6 +357,11 @@ The helper picks the test by the target:
   nothing propagates to the host. A disabled site is therefore checked as
   it would be once enabled.
 
+That is the host runtime's shadow test. It runs the host's own nginx, and
+it is unchanged by docker mode. With `runtime: docker` the shadow test
+runs inside the container instead; see
+[Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
+
 A shadow test needs root with `CAP_SYS_ADMIN` to make the namespace, so
 `nexusd` must run as root, as `install.sh` sets it up; the helper runs as
 root outside the systemd sandbox. The copy is limited to 64 MiB of
@@ -362,6 +370,52 @@ shadow test with `dependency-unavailable`. Shadow tests need Linux.
 
 Test output is capped at 64 KiB in results (`outputTruncated`). The full
 output, up to the operation output cap, is in the operation log.
+
+### Shadow tests with `runtime: docker`
+
+With `runtime: docker` the shadow test runs nginx inside the running
+container, as `docker exec nginx -t` would, without changing anything the
+container's own processes read:
+
+1. The helper inspects the container, opens its main process's
+   namespaces, reads its capability bounding set and its cgroup, and
+   inspects it again. A container that is stopped, paused or restarting,
+   or that restarted in between, is not tested: `dependency-unavailable`,
+   nothing tested.
+2. It starts a child, a `nexusd` process, that joins the container's
+   mount, network, UTS, IPC and PID namespaces, as `docker exec` does. It
+   does not join the container's user namespace: docker mode is rootful
+   only.
+3. The child makes a private copy of the container's mount namespace, so
+   nothing it mounts reaches the container or the host. It checks that
+   `container.includeDir`, seen from inside the container, is the same
+   directory (device and inode) as `includeDir` on the host. When it is
+   not, the bind mount is not the one configured, and the test fails with
+   `dependency-unavailable`, nothing tested.
+4. It copies the include directory's top level to a tmpfs, as the host
+   test does (with the same 64 MiB limit), places the candidate under the
+   site's enabled name, and mounts the copy over `container.includeDir`.
+5. It enters the container's cgroup, then starts `nginx -t` (the binary at
+   `container.nginx`, with the environment
+   `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `LC_ALL=C`) as its own child.
+   So nginx runs in the container's PID namespace, with the container's
+   own `/proc`, and reads the container's filesystem with the copy in
+   place.
+
+Host names in the configuration, such as a `proxy_pass` to another
+container by name or a `resolver`, are tested as the container sees them:
+nginx resolves them in the container's network namespace, through the
+container's `/etc/resolv.conf` and `/etc/hosts`, so Docker's embedded DNS
+answers on a user-defined network.
+
+The test's nginx is briefly a process of the container, as with
+`docker exec nginx -t`: the container's own processes can see it while it
+runs, and it counts toward the container's limits. The test is bounded by
+`testTimeout`, and a timeout or a cancel kills it. The private namespace,
+and every mount in it, ends with the child. The
+[Security](#the-shadow-test-with-runtime-docker) section says what confines
+the test and what it can reach. Shadow tests need Linux, in docker mode as
+on the host.
 
 ### The pid directory on Alpine
 
@@ -534,16 +588,12 @@ listing, reading, renaming and writing them works exactly as on the host.
 Nexus never creates, removes, pulls or recreates the container; you run it
 (for example with `docker run` or Compose) and Nexus acts on it.
 
-What works in docker mode today:
+What works in docker mode:
 
 - Status, the site reads, `nexus nginxconfig test`, start, stop and restart.
 - Reload: a `SIGHUP` that nexusd sends by pidfd to the container's nginx master, then verified; see [Reload with `runtime: docker`](#reload-with-runtime-docker).
 - Enable and disable (`nexus nginxsite start` and `stop`), and writes to an enabled site (`add` and `update`): tested with `nginx -t` inside the running container, reloaded and verified, and rolled back on a failed test or reload, as on the host.
-- `whatIf` and writes to a disabled site are not yet supported, as they need the shadow test: they fail `dependency-unavailable` and nothing is written.
-
-That refusal says "the shadow test is not yet supported with runtime:
-docker; nothing was changed". The name, `ifMatch` and managed-site checks
-still run first.
+- `whatIf` and writes to a disabled site: a shadow test inside the running container; see [Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
 
 ### Docker settings
 
@@ -689,7 +739,9 @@ the host, and the test is bounded by `testTimeout`. In an operation, an
 exec that outlives it is killed only once its process is proven to be that
 exec (its PID namespace, binary and command line); otherwise it is left
 and logged.
-Nothing but `nginx -t` and `nginx -v` ever runs in the container.
+Nothing but `nginx -t` and `nginx -v` ever runs in the container. The
+shadow test's `nginx -t` is started differently; see
+[Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
 
 ### When the container is not running
 
@@ -703,6 +755,7 @@ container:
 | Configuration test | `nginx-not-running` inside the operation, nothing tested |
 | Reload | `nginx-not-running` (422) before any operation exists; a paused container is refused too |
 | Enable, disable, add, update | `dependency-unavailable`, nothing changed |
+| `whatIf` | `dependency-unavailable`, nothing tested |
 
 ### Unsupported setups
 
@@ -742,7 +795,7 @@ on it only when none is queued or running.
 | `nginx-reload-failed` | Inside the operation | A reload was rejected or the master exited. Carries `observed`, `rolledBack`, `rollbackReload` and `testOutput` |
 | `conflict` | 409 | `add` or `ifMatch: none` of an existing site, or a stale `ifMatch` |
 | `validation-failed` | 422 | A bad name, content that is not UTF-8, holds a NUL or is too large, or `enabled` on an existing site |
-| `dependency-unavailable` | Inside the operation | A test or an init system call could not run or timed out, a shadow test could not run, nginx's master could not be identified, or nginx did not reach the commanded state. With `runtime: docker`, also an operation that is not yet supported there, or a change while the container is not running. The detail says what, if anything, was changed or rolled back |
+| `dependency-unavailable` | Inside the operation | A test or an init system call could not run or timed out, a shadow test could not run, nginx's master could not be identified, or nginx did not reach the commanded state. With `runtime: docker`, also a change or a `whatIf` while the container is not running, and a shadow test of a container with an SELinux label. The detail says what, if anything, was changed or rolled back |
 | `outcome-unknown` | Inside the operation | See [above](#what-outcome-unknown-means) |
 
 The [API reference](api.md#schemas) has each problem's schema.
@@ -822,3 +875,99 @@ returned operation with `get_operation`.
   renames and service changes run in the detached helper
   (`nexus-op-<id>`), as root, outside the sandbox. On OpenRC there is no
   sandbox at all.
+
+### The shadow test with `runtime: docker`
+
+A `whatIf`, and a write to a disabled site, run a
+[shadow test inside the container](#shadow-tests-with-runtime-docker). The
+binary it runs comes from the container, so this is what that test can
+reach.
+
+#### How it runs
+
+The shadow test runs the binary at `container.nginx`, from the container's
+current filesystem, writable layer included, as uid 0 in the init user
+namespace: docker mode is rootful only. It runs in the container's mount
+(a private copy), network, UTS, IPC and PID namespaces and in the
+container's cgroup. It has the container's capability bounding set,
+`no_new_privs`, and the container's AppArmor profile when it has one. It
+does not run under Docker's seccomp profile: a fixed deny filter is
+applied instead.
+
+#### What confines it
+
+These are the same as `docker exec`:
+
+- signals reach only the container's own processes;
+- System V IPC and POSIX message queues are the container's;
+- `/proc` is the container's own, with Docker's masked and read-only
+  paths, and lists only the container's processes;
+- the container's device rules, pids limit and memory limit apply, so a
+  host block device node cannot be opened even when the container can
+  make one;
+- it never holds a capability the container lacks.
+
+Beyond `docker exec`:
+
+- `no_new_privs` is always set;
+- the filter denies the kernel keyring calls (`keyctl`, `add_key`,
+  `request_key`), new namespaces (`unshare` and `clone` with namespace
+  flags, and `clone3`), `userfaultfd`, `perf_event_open`, `bpf`,
+  `io_uring` and non-default `personality` values, even where the
+  container's own profile would allow them;
+- no host file descriptor crosses: only stdin, stdout and stderr.
+
+#### What remains
+
+1. **seccomp.** The container's own seccomp profile is not applied.
+   Docker's default profile is an allowlist, and the syscalls it omits
+   that the filter does not deny stay reachable, as far as the container's
+   capabilities allow. Most of them need a capability a default container
+   lacks, are obsolete, or affect only the calling process. A container
+   with a stricter custom profile (`--security-opt seccomp=…`) gets only
+   the filter. A container run `seccomp=unconfined` gets the filter, which
+   is stricter.
+2. **SELinux.** Containers with an SELinux label are refused: the test
+   fails with `dependency-unavailable`, nothing tested.
+3. **AppArmor.** It is applied only when the container has a profile, and
+   the test fails if that profile is not loaded.
+4. **cgroup namespace.** It is not joined, so the test's nginx reads its
+   cgroup as the host's path for the container's cgroup.
+5. **Parentage.** The test's nginx is the child of a host-namespace
+   `nexusd` process, and it has no death signal of its own: Go cannot give
+   one to a child born in another PID namespace. While the operation's
+   helper runs, every end of the test kills nginx's process group, so
+   nothing outlives the test. That includes a timeout, a cancel, and the
+   `nexusd` child dying. If the helper itself is killed without a
+   `SIGTERM` (`SIGKILL`, the OOM killer, a crash), its `nexusd` child
+   receives `SIGTERM` as its death signal, kills the test's nginx, reaps
+   it, and exits. The test's nginx outlives the test only when both
+   `nexusd` processes die without that handler running: both killed by
+   `SIGKILL` at once, the OOM killer taking both, or a kill of the whole
+   process tree. It then runs to its own end. It stays in the container's
+   PID namespace and cgroup, under the container's limits, and the
+   container's stop kills it. The host's init reaps it, not the
+   container's init, and inside the container its parent PID reads 0.
+6. **Visibility.** While the test runs, the container's root processes
+   can see the test's nginx, its `/proc/<pid>/root` (the candidate and the
+   include-directory copy) and its memory, as they can see a
+   `docker exec nginx -t`: all of it is visible inside the container. For
+   a `whatIf` that is never applied, the candidate's content is exposed to
+   the container for the length of the test.
+7. **Cgroup membership of the helper's child.** The `nexusd` child that
+   starts the test's nginx moves into the container's cgroup first. Its
+   threads count toward the container's pids limit and its later memory
+   toward the memory limit, and stopping the container kills it, which
+   ends the test as "could not run".
+
+#### The trust it needs
+
+So the trust a docker shadow test needs is the container's own. A
+compromised container, or a replaced binary in its writable layer, reaches
+through a `whatIf` only what its own root processes reach. The exceptions
+are item 1's seccomp gap and item 6's sight of a candidate that might
+never be applied. It cannot signal host processes, use host IPC or
+keyrings, open host block devices, or escape its limits.
+
+With the host runtime the shadow test is unchanged: it runs the host's own
+nginx at `/usr/sbin/nginx`, in a private mount namespace on the host.
