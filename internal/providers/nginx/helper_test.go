@@ -181,6 +181,9 @@ type fakeCall struct {
 	Argv          []string `json:"argv"`
 	IncludedFiles []string `json:"includedFiles"`
 	ExitCode      int      `json:"exitCode"`
+	Hostname      string   `json:"hostname"`
+	Pid           int      `json:"pid"`
+	Marker        bool     `json:"marker"`
 }
 
 func readFakeCalls(t *testing.T, path string) []fakeCall {

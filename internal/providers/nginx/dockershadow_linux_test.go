@@ -14,6 +14,7 @@ package nginx
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -279,12 +280,15 @@ const (
 // nginx-docker-runtime TC-79: whatIf in docker mode runs nginx -t inside the container's namespaces
 // Owner WI 5.3. Type: integration (T0-root). Requirements: FR-11, OQ-3 (revised), A-3 (D-13).
 //
-// fakenginx's call log records argv, includedFiles and the exit code only;
-// the hostname, /.nexus-marker and the PID-namespace membership are the
-// probe's to show (TC-121's P1 and P3), and A-3's error log is shown here
-// by the valid verdict: the error log resolves through /proc/self/fd/2 only
-// for a process in the fake's PID namespace. TC-120's exec-no-fork control
-// is the negative control.
+// fakenginx's call log records, besides argv, includedFiles and the exit
+// code, the hostname, the PID and whether /.nexus-marker exists as the
+// shadow's nginx saw them: the fake's hostname and marker show the UTS and
+// mount namespaces were joined, and a PID that is not 1 and below pid_max
+// shows a process of the fake's PID namespace, not init's. (The call exits
+// before the test reads its log, so a host-visible PID cannot be compared.)
+// A-3's error log is shown by the valid verdict: the error log resolves
+// through /proc/self/fd/2 only for a process in the fake's PID namespace.
+// TC-120's exec-no-fork control is the negative control.
 func TestDockerShadowWhatIf(t *testing.T) {
 	requireShadowRoot(t)
 	r := newDShadowRig(t, fakeOptions{caps: "docker-default", deviceDeny: true})
@@ -319,9 +323,26 @@ func TestDockerShadowWhatIf(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("fakenginx in the fake ran %d times, want 2: %+v", len(calls), calls)
 	}
+	pidMaxText, err := os.ReadFile("/proc/sys/kernel/pid_max")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidMax, err := strconv.Atoi(strings.TrimSpace(string(pidMaxText)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range calls {
 		if !slices.Equal(c.Argv, []string{"/usr/sbin/nginx", "-t"}) {
 			t.Errorf("fakenginx argv %q, want [/usr/sbin/nginx -t]", c.Argv)
+		}
+		if c.Hostname != r.fc.hostname {
+			t.Errorf("fakenginx ran with hostname %q, want the container's %q", c.Hostname, r.fc.hostname)
+		}
+		if !c.Marker {
+			t.Error("fakenginx did not see /.nexus-marker: it ran outside the container's mount namespace")
+		}
+		if c.Pid == 1 || c.Pid <= 0 || c.Pid >= pidMax {
+			t.Errorf("fakenginx pid %d, want a PID in the fake's PID namespace: not 1, below pid_max %d", c.Pid, pidMax)
 		}
 		// The invalid run stops at the candidate, the first file in order.
 		want := []string{"/etc/nginx/conf.d/c.conf", "/etc/nginx/conf.d/default.conf"}
@@ -496,7 +517,13 @@ func TestDockerShadowInvisible(t *testing.T) {
 		if w, ok := rootBefore[p]; !ok {
 			t.Errorf("the fake rootfs holds %s, which was not there before", p)
 		} else if w != v && p != "tmp" && p != "tmp/nexus-block" && p != "usr/sbin" {
-			// usr/sbin holds fakenginx's call log, which nginx -t writes.
+			// Three entries are exempt from the changed-entry check only (a
+			// new path is still an error): usr/sbin holds fakenginx's call
+			// log, which nginx -t writes; tmp and tmp/nexus-block are the
+			// control FIFO's directory and the FIFO itself, whose recorded
+			// size may move while the test pairs and releases it. The pid
+			// file and temp path nginx -t makes are pre-seeded above, so the
+			// exemptions cannot hide something the shadow left.
 			t.Errorf("the fake rootfs's %s changed: %s, was %s", p, v, w)
 		}
 	}
@@ -1147,6 +1174,10 @@ func TestContainerCgroups(t *testing.T) {
 		noDir     bool
 		wantLines []string
 		refused   string
+		// root is every mount's mountinfo root field ("" is /).
+		root string
+		// refusedAlso is a second substring the refusal must carry.
+		refusedAlso string
 	}{
 		{name: "v2", lines: []string{v2Line}, mounts: []mount{{"", "cgroup2", "rw,nsdelegate"}},
 			wantLines: []string{v2Line}},
@@ -1154,6 +1185,15 @@ func TestContainerCgroups(t *testing.T) {
 		{name: "hybrid on OpenRC", lines: openrcLines, mounts: openrcMounts, wantLines: openrcLines[:5]},
 		{name: "hybrid with unified", lines: openrcLines,
 			mounts: append(slices.Clone(openrcMounts), mount{"unified", "cgroup2", "rw,nsdelegate"}), wantLines: openrcLines},
+		// A nested cgroup namespace's mount: mountinfo's root field is the
+		// container's own cgroup, so the line's path is read relative to it.
+		{name: "mount root is not /", lines: []string{v2Line},
+			mounts: []mount{{"", "cgroup2", "rw,nsdelegate"}}, root: "/docker", wantLines: []string{v2Line}},
+		// The line's path is not under the mount's root: the directory it names
+		// is not reachable through this mount, so it is refused, not joined.
+		{name: "path outside the mount root", lines: []string{v2Line},
+			mounts: []mount{{"", "cgroup2", "rw,nsdelegate"}}, root: "/elsewhere",
+			refused: v2Line, refusedAlso: "outside the mount root /elsewhere"},
 		{name: "controller line with no mount", lines: v1Lines,
 			mounts:  slices.DeleteFunc(slices.Clone(v1Mounts), func(m mount) bool { return m.dir == "pids" }),
 			refused: "9:pids:" + ctr},
@@ -1165,11 +1205,14 @@ func TestContainerCgroups(t *testing.T) {
 			base := t.TempDir()
 			var mi strings.Builder
 			point := func(m mount) string { return filepath.Join(base, "sys/fs/cgroup", m.dir) }
+			// sub is the container's directory under the mount's point: ctr
+			// with the mount's root stripped.
+			sub := func() string { return strings.TrimPrefix(ctr, row.root) }
 			for i, m := range row.mounts {
-				fmt.Fprintf(&mi, "%d 23 0:%d / %s rw,nosuid,nodev,noexec,relatime shared:%d - %s cgroup %s\n", 30+i,
-					26+i, point(m), 4+i, m.fstype, m.super)
+				fmt.Fprintf(&mi, "%d 23 0:%d %s %s rw,nosuid,nodev,noexec,relatime shared:%d - %s cgroup %s\n", 30+i,
+					26+i, cmp.Or(row.root, "/"), point(m), 4+i, m.fstype, m.super)
 				if !row.noDir {
-					if err := os.MkdirAll(filepath.Join(point(m), ctr), 0o755); err != nil {
+					if err := os.MkdirAll(filepath.Join(point(m), sub()), 0o755); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -1195,6 +1238,12 @@ func TestContainerCgroups(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), row.refused) {
 					t.Errorf("containerCgroups: %v, lines %q; want a refusal naming %q", err, lines, row.refused)
 				}
+				if row.refusedAlso != "" && (err == nil || !strings.Contains(err.Error(), row.refusedAlso)) {
+					t.Errorf("the refusal %v does not say %q", err, row.refusedAlso)
+				}
+				if row.refusedAlso != "" && (len(lines) != 0 || len(dirs) != 0) {
+					t.Errorf("a refusal returned lines %q and %d dirs", lines, len(dirs))
+				}
 				if row.noDir && (err == nil || !strings.Contains(err.Error(), filepath.Join(base, "sys/fs/cgroup", ctr))) {
 					t.Errorf("the refusal %v does not name the path", err)
 				}
@@ -1217,7 +1266,7 @@ func TestContainerCgroups(t *testing.T) {
 					switch {
 					case ctrls == "" && m.fstype == "cgroup2",
 						ctrls != "" && m.fstype == "cgroup" && strings.Contains(","+m.super+",", ","+ctrls+","):
-						want = filepath.Join(point(m), ctr)
+						want = filepath.Join(point(m), sub())
 					}
 				}
 				var got, exp unix.Stat_t

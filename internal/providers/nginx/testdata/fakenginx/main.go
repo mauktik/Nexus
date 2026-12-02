@@ -49,8 +49,11 @@
 // includeDir), blockFifo with blockCount (the first blockCount -t runs,
 // counted in <path>.json.blockcount, block on reading the FIFO), sleepMs (a
 // delay before the verdict) and hangV (-v blocks). Every invocation that
-// ends appends {argv, includedFiles, exitCode} to <path>.json.calls; one
-// killed while blocked writes nothing. A -V invocation appends to
+// ends appends {argv, includedFiles, exitCode} to <path>.json.calls, with
+// the optional members hostname (os.Hostname), pid (os.Getpid) and marker
+// (true when /.nexus-marker exists) that show which namespaces it ran in;
+// each is left out when empty, false or unknown. One killed while blocked
+// writes nothing. A -V invocation appends to
 // <path>.json.vcalls instead: the helper runs it before a -t to find the
 // pid path, and .calls stays the record of the tests and -v.
 //
@@ -154,6 +157,11 @@ type call struct {
 	Argv          []string `json:"argv"`
 	IncludedFiles []string `json:"includedFiles"`
 	ExitCode      int      `json:"exitCode"`
+	// Where the call ran: the UTS namespace's hostname, the PID in the PID
+	// namespace it ran in, and whether the mount namespace has /.nexus-marker.
+	Hostname string `json:"hostname,omitempty"`
+	Pid      int    `json:"pid,omitempty"`
+	Marker   bool   `json:"marker,omitempty"`
 }
 
 // usageError is a refusal: exit 2, recorded in <path>.json.denied.
@@ -163,7 +171,10 @@ func (e usageError) Error() string { return e.msg }
 
 func main() {
 	self := selfPath()
-	c := call{Argv: os.Args, IncludedFiles: []string{}}
+	c := call{Argv: os.Args, IncludedFiles: []string{}, Pid: os.Getpid()}
+	c.Hostname, _ = os.Hostname() // left out of the record when unknown
+	_, err := os.Stat("/.nexus-marker")
+	c.Marker = err == nil
 	c.ExitCode = run(self, &c, os.Stdout, os.Stderr)
 	log := self + ".json.calls"
 	if slices.Equal(os.Args[1:], []string{"-V"}) {
