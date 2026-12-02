@@ -148,8 +148,9 @@ func (p *Provider) UseOpsDir(dir string) { p.opsDir.Store(&dir) }
 
 // controller is the service controller: the injected one, or svcctl for the
 // host's init system with each call bounded by stateTimeout. Docker mode
-// has none yet: the reads and admissions that need it fail with
-// dependency-unavailable, and never reach the host's init system (FR-12).
+// has none: its reads and admissions go to the Engine (dockerprovider.go),
+// and a caller that reaches here in docker mode fails rather than reach the
+// host's init system (FR-12).
 func (p *Provider) controller(s Settings) (svcctl.Controller, error) {
 	if s.docker() {
 		return nil, errDockerNotYetSupported
@@ -176,26 +177,29 @@ func includeDirTrust(path string, uid uint32, perm fs.FileMode) string {
 	return ""
 }
 
+// unavailableStatus is a Preflight result of unavailable with the reason.
+func unavailableStatus(format string, args ...any) provider.Status {
+	return provider.Status{State: apitypes.ProviderUnavailable, Reason: fmt.Sprintf(format, args...)}
+}
+
 // Preflight reports the provider available only when, in order: the nginx
 // binary is a regular executable file; detached operations can run, which
 // every change needs; the init system knows the service; and includeDir is a
 // directory itself, not a symlink to one (FR-2a), owned by root and not
 // writable by its group or others (SEC-3). Each failure names what is
 // missing. Nothing here is cached across calls, so a reload (SIGHUP) or a
-// call-time re-check notices nginx installed after nexusd started.
+// call-time re-check notices nginx installed after nexusd started. Docker
+// mode checks neither the host's nginx binary nor its init system: it is
+// preflightDocker (FR-12, FR-13).
 func (p *Provider) Preflight(ctx context.Context) provider.Status {
 	if p.preflight != nil {
 		return p.preflight(ctx)
 	}
 	s := p.Settings()
-	unavailable := func(format string, args ...any) provider.Status {
-		return provider.Status{State: apitypes.ProviderUnavailable, Reason: fmt.Sprintf(format, args...)}
-	}
-	// Docker mode checks neither the host's nginx binary nor its init
-	// system: it is unavailable until the docker runtime ships (FR-12).
 	if s.docker() {
-		return unavailable("%s", dockerNotYetSupported)
+		return p.preflightDocker(ctx, s)
 	}
+	unavailable := unavailableStatus
 
 	fi, err := os.Stat(p.nginx)
 	switch {
@@ -224,26 +228,8 @@ func (p *Provider) Preflight(ctx context.Context) provider.Status {
 			s.Service, ctl.Init())
 	}
 
-	di, err := os.Lstat(s.IncludeDir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return unavailable("includeDir %s does not exist", s.IncludeDir)
-	case err != nil:
-		return unavailable("includeDir %s cannot be checked: %v", s.IncludeDir, err)
-	case di.Mode()&fs.ModeSymlink != 0:
-		return unavailable("includeDir %s is a symlink: it must be the directory itself", s.IncludeDir)
-	case !di.IsDir():
-		return unavailable("includeDir %s is not a directory", s.IncludeDir)
-	}
-	// Whoever can change includeDir can swap what a root helper reads and
-	// renames in it between its checks and its changes, so it must be root's
-	// alone. The provider is unavailable otherwise (reads included), which
-	// names the directory and what to fix, rather than refusing each
-	// operation separately.
-	if st, ok := di.Sys().(*syscall.Stat_t); ok {
-		if reason := includeDirTrust(s.IncludeDir, st.Uid, di.Mode().Perm()); reason != "" {
-			return unavailable("%s", reason)
-		}
+	if ds, ok := includeDirStatus(s); !ok {
+		return ds
 	}
 
 	return provider.Status{State: apitypes.ProviderEnabled, Details: map[string]any{
@@ -254,6 +240,36 @@ func (p *Provider) Preflight(ctx context.Context) provider.Status {
 		DetailDisabledSuffix: s.DisabledSuffix,
 		DetailVersion:        p.versions.get(ctx, p.nginx, p.versionTimeout),
 	}}
+}
+
+// includeDirStatus checks includeDir for Preflight, in either runtime: it
+// must be a directory itself, not a symlink to one (FR-2a), owned by root
+// and not writable by its group or others (SEC-3). On a failure it returns
+// the unavailable status and false.
+func includeDirStatus(s Settings) (provider.Status, bool) {
+	unavailable := unavailableStatus
+	di, err := os.Lstat(s.IncludeDir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return unavailable("includeDir %s does not exist", s.IncludeDir), false
+	case err != nil:
+		return unavailable("includeDir %s cannot be checked: %v", s.IncludeDir, err), false
+	case di.Mode()&fs.ModeSymlink != 0:
+		return unavailable("includeDir %s is a symlink: it must be the directory itself", s.IncludeDir), false
+	case !di.IsDir():
+		return unavailable("includeDir %s is not a directory", s.IncludeDir), false
+	}
+	// Whoever can change includeDir can swap what a root helper reads and
+	// renames in it between its checks and its changes, so it must be root's
+	// alone. The provider is unavailable otherwise (reads included), which
+	// names the directory and what to fix, rather than refusing each
+	// operation separately.
+	if st, ok := di.Sys().(*syscall.Stat_t); ok {
+		if reason := includeDirTrust(s.IncludeDir, st.Uid, di.Mode().Perm()); reason != "" {
+			return unavailable("%s", reason), false
+		}
+	}
+	return provider.Status{}, true
 }
 
 // Bindings binds the synchronous reads and the nine detached operations.

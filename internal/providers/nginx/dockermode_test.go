@@ -3,8 +3,8 @@
 
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
-// Stubs of planning/nginx-docker-runtime/test-cases.md TC-45, TC-58.
-// Owner work items: 3.1, 3.2. Each test's body comment is the case's
+// Stubs of planning/nginx-docker-runtime/test-cases.md TC-58.
+// Owner work items: 3.2. Each test's body comment is the case's
 // Setup, Steps and Expected; the owning developer writes the
 // test from it once the symbols it names exist and deletes the t.Skip
 // line. An un-skipped passing test is the GREEN signal (test-strategy.md,
@@ -12,7 +12,10 @@
 //
 // nginx-docker-runtime TC-6 to TC-11 (WI 1.2) are implemented: the docker
 // runtime's settings, its input.json, the helper's docker prefix and the
-// phase 1 fail-closed nexusd side and helper env. TC-12 to TC-16 (WI 1.3)
+// phase 1 fail-closed helper env. TC-10, the phase 1 fail-closed nexusd
+// side, is retired by WI 3.1, whose TC-37 to TC-43 (dockerprovider_test.go)
+// replace it; TC-45 (WI 3.1) extends TC-13 to the real docker reads.
+// TC-12 to TC-16 (WI 1.3)
 // are implemented and stay in force in every later phase: host input.json
 // and shadow.json keep the base's members, and docker mode never reaches the
 // host's init system or nginx.
@@ -350,36 +353,6 @@ type failShadow struct{ t *testing.T }
 func (f failShadow) Test(context.Context, string, string) (TestOutput, error) {
 	f.t.Error("the shadow tester was called")
 	return TestOutput{}, errors.New("failShadow")
-}
-
-// nginx-docker-runtime TC-10: Phase 1 nexusd side fails closed in docker mode
-// Owner WI 1.2. Type: integration. Requirements: FR-12.
-func TestPhase1NexusdFailsClosed(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "sbin", "nginx")
-	p, _ := dockerProvider(t, missing, nil, dockerSection("nginx", "/usr/sbin/nginx", t.TempDir()))
-	ctx := context.Background()
-
-	st := p.Preflight(ctx)
-	if st.State != apitypes.ProviderUnavailable || st.Reason != dockerReason {
-		t.Errorf("Preflight = %s %q, want %s %q", st.State, st.Reason, apitypes.ProviderUnavailable, dockerReason)
-	}
-	for _, not := range []string{"/usr/sbin/nginx", missing, "init system", "openrc"} {
-		if strings.Contains(st.Reason, not) {
-			t.Errorf("Preflight reason %q mentions %q", st.Reason, not)
-		}
-	}
-
-	wantUnavailable := func(what string, err error) {
-		t.Helper()
-		var pe *problem.Error
-		if !errors.As(err, &pe) || pe.Slug() != problem.DependencyUnavailable ||
-			!strings.Contains(pe.Detail, dockerReason) {
-			t.Errorf("%s = %v, want %s with %q", what, err, problem.DependencyUnavailable, dockerReason)
-		}
-	}
-	_, err := p.status(ctx, spec.StatusInput{})
-	wantUnavailable("status", err)
-	wantUnavailable("admitReload", p.admitReload(ctx, spec.ServiceActionInput{}))
 }
 
 // nginx-docker-runtime TC-11: Phase 1 helper docker env fails closed
@@ -916,14 +889,76 @@ func TestDowngradedHelperRefusesDockerAction(t *testing.T) {
 // nginx-docker-runtime TC-45: The real docker reads never touch the host init system or nginx
 // Owner WI 3.1 (extends TC-13). Type: integration. Requirements: FR-12.
 func TestDockerModeNeverCallsHostNexusdRealPaths(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-45 (WI 3.1)")
+	for _, running := range []bool{true, false} {
+		name := "stopped"
+		if running {
+			name = "running"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			hostInc := filepath.Join(root, "conf.d")
+			emptyDir(t, hostInc)
+			writeTree(t, hostInc, map[string]string{"a.conf": validSite})
+			hostNginx := filepath.Join(root, "nginx")
+			installFakeNginx(t, hostNginx, fakeDirs(t, root, hostInc))
+			var calls atomic.Int64
+			r := newDockerRig(t, func(o *Options) {
+				o.Services = countingController{&calls}
+				o.Nginx = hostNginx
+			}, nil)
+			if !running {
+				r.f.stopFake()
+			}
+			ctx := context.Background()
 
-	// Setup: TC-13's counting fakes, with the fake Engine running, and again with it stopped.
-	// Steps:
-	//   1. Run TC-13's steps against the real docker branches.
-	// Expected:
-	//   - The counter is 0, and the fakenginx call log is empty.
-	//   - Every Engine call is on the fake socket.
+			// TC-13's steps, now answered by the fake Engine.
+			if st := r.p.Preflight(ctx); st.State != apitypes.ProviderEnabled {
+				t.Errorf("Preflight = %s %q; want available from the Engine", st.State, st.Reason)
+			}
+			l, err := r.p.status(ctx, spec.StatusInput{})
+			if err != nil || len(l.Items) != 1 || l.Items[0].Properties.InitSystem != string(dockerInit) {
+				t.Errorf("status = %+v, %v; want the container's state from the Engine", l, err)
+			}
+			err = r.p.admitReload(ctx, spec.ServiceActionInput{})
+			var pe *problem.Error
+			switch {
+			case running && err != nil:
+				t.Errorf("admitReload of the running container = %v; want admitted", err)
+			case !running && (!errors.As(err, &pe) || pe.Slug() != problem.NginxNotRunning):
+				t.Errorf("admitReload of the stopped container = %v; want nginx-not-running", err)
+			}
+			for _, ac := range everyAction() {
+				if err := ac.prepare(r.p, provider.NewRun("op-"+ac.action, nil)); err != nil {
+					t.Errorf("prepare %s: %v", ac.action, err)
+				}
+			}
+
+			if n := calls.Load(); n != 0 {
+				t.Errorf("the init-system controller was called %d times in docker mode, want 0", n)
+			}
+			if c := readFakeCalls(t, hostNginx); len(c) != 0 {
+				t.Errorf("the host nginx was run in docker mode: %+v", c)
+			}
+			if _, err := os.Lstat(hostNginx + ".json.denied"); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("%s.json.denied: %v, want none: the host nginx was run", hostNginx, err)
+			}
+			// Every Engine call went to the fake's socket, the only one the
+			// provider is given: the fake saw the reads.
+			var inspects, infos int
+			for _, c := range r.f.Calls() {
+				switch {
+				case c.Path == "/containers/nginx/json":
+					inspects++
+				case c.Path == "/info":
+					infos++
+				}
+			}
+			if r.f.Pings() == 0 || infos != 1 || inspects != 3 {
+				t.Errorf("the fake saw %d pings, %d info and %d inspects; want the reads' 1+, 1 and 3",
+					r.f.Pings(), infos, inspects)
+			}
+		})
+	}
 }
 
 // nginx-docker-runtime TC-58: No docker action ever calls a host-only component

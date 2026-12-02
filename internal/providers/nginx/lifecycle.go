@@ -61,9 +61,13 @@ func (p *Provider) lifecycleBinding(op def.Typed[spec.ServiceActionInput, spec.S
 // admitReload refuses a reload of an nginx that is not running with
 // nginx-not-running (422), before any operation exists: a reload never
 // starts nginx. The helper checks again, because the state can change while
-// the operation waits in the lane.
+// the operation waits in the lane. In docker mode the container's state
+// decides (admitReloadDocker).
 func (p *Provider) admitReload(ctx context.Context, _ spec.ServiceActionInput) error {
 	s := p.Settings()
+	if s.docker() {
+		return p.admitReloadDocker(ctx, s)
+	}
 	ctl, err := p.controller(s)
 	if err != nil {
 		return problem.New(problem.DependencyUnavailable, fmt.Sprintf("nginx needs a supported init system: %v", err)).

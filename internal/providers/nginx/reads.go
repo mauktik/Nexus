@@ -27,10 +27,14 @@ var cursorRE = regexp.MustCompile(spec.CursorPattern)
 
 // status reports the service's live state and the effective settings. It
 // runs no configuration test (FR-3): only the init system's status query
-// and the cached `nginx -v`.
+// and the cached `nginx -v`. In docker mode the Engine's inspect of the
+// container is the state (statusDocker, FR-7).
 func (p *Provider) status(ctx context.Context, _ spec.StatusInput) (apitypes.List[spec.Service], error) {
 	var none apitypes.List[spec.Service]
 	s := p.Settings()
+	if s.docker() {
+		return p.statusDocker(ctx, s)
+	}
 	ctl, err := p.controller(s)
 	if err != nil {
 		return none, unavailable(err.Error())
