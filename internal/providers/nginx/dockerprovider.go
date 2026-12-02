@@ -142,6 +142,9 @@ func (p *Provider) preflightDocker(ctx context.Context, s Settings) provider.Sta
 	if ds, ok := includeDirStatus(s); !ok {
 		return ds
 	}
+	if rw, bind := includeBindWritable(r.Mounts, s.Container.IncludeDir); rw {
+		p.warnWritableBind(name, bind, s.IncludeDir)
+	}
 
 	if a := p.detach(); !a.Available {
 		return unavailableStatus("nginx changes run only as detached operations: %s", a.Reason)
@@ -227,6 +230,40 @@ func mountCoverage(mounts []container.MountPoint, hostDir, ctrDir string) (ok bo
 		list = "its bind mounts: " + strings.Join(binds, ", ")
 	}
 	return false, fmt.Sprintf("covers includeDir %s at %s; %s (%s)", hostDir, ctrDir, list, why)
+}
+
+// includeBindWritable reports whether the mount that decides what ctrDir is
+// (mountCoverage's choice: the longest Destination that is ctrDir or a
+// parent) is read-write, and names it as Source -> Destination.
+func includeBindWritable(mounts []container.MountPoint, ctrDir string) (rw bool, bind string) {
+	ctrDir = path.Clean(ctrDir)
+	var top *container.MountPoint
+	for i := range mounts {
+		m := &mounts[i]
+		if beneath(ctrDir, path.Clean(m.Destination)) &&
+			(top == nil || len(path.Clean(m.Destination)) > len(path.Clean(top.Destination))) {
+			top = m
+		}
+	}
+	if top == nil {
+		return false, ""
+	}
+	return top.RW, top.Source + " -> " + top.Destination
+}
+
+// warnWritableBind logs, once per bind, that the container's root can write
+// the host includeDir through a read-write bind (SEC-3). It does not make the
+// provider unavailable: docs/nginx.md recommends `:ro`, and nexus writes on
+// the host side either way.
+func (p *Provider) warnWritableBind(name, bind, includeDir string) {
+	key := name + " " + bind
+	if last := p.rwBindWarned.Load(); last != nil && *last == key {
+		return
+	}
+	p.rwBindWarned.Store(&key)
+	p.log.Warn("the nginx container's include-directory bind is read-write: the container's root can create, "+
+		"replace and change files in the host includeDir, which the root-only check on the host cannot see; "+
+		"bind it read-only (:ro)", "container", name, "bind", bind, "includeDir", includeDir)
 }
 
 // beneath reports whether p is dir or lies under it; both are clean.

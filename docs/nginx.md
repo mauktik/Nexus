@@ -663,7 +663,13 @@ the same relative path under its destination. In the example the bind
 `/srv/nginx` -> `/etc/nginx` covers `includeDir: /srv/nginx/conf.d` at
 `container.includeDir: /etc/nginx/conf.d`; a bind of `/srv/nginx/conf.d`
 at `/etc/nginx/conf.d` would too. A read-only bind is accepted: Nexus
-writes on the host side. Paths are compared as written, after cleaning,
+writes on the host side. **Bind it read-only (`:ro`).** A read-write bind
+is accepted too, with a warning in the nexusd log (once per bind), but the
+container's root, which is uid 0 with no user namespace, can then create,
+replace and change files in the host `includeDir`. The root-only check on
+the host's directory cannot see that, and it gives a compromised container
+control of the file names, contents and modes that Nexus later lists,
+backs up, restores and copies into a shadow test. Paths are compared as written, after cleaning,
 without resolving symlinks. A named volume, a tmpfs or a configuration
 baked into the image is not covered, and the provider reports
 `unavailable`, naming both directories and listing the container's bind

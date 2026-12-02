@@ -87,6 +87,11 @@ type Provider struct {
 	versions       versionCache
 	versionTimeout time.Duration // VersionTimeout outside tests
 
+	// rwBindWarned is the read-write include-directory bind preflightDocker
+	// last warned about (SEC-3), so one warning is logged per bind, not one
+	// per capability check.
+	rwBindWarned atomic.Pointer[string]
+
 	// executable is the nexusd that runs the helper: os.Executable outside
 	// tests. afterPrepare, set only by tests, runs on the operation's
 	// directory once input.json is written.
