@@ -1,0 +1,712 @@
+// SPDX-FileCopyrightText: 2026 Mauktik Gandhi
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux
+
+package nginx
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// The docker shadow child (D-13, Data Flow 6 step 4). It joins the
+// container as `runc exec` does: on its locked thread it joins the
+// container's mount, network, UTS, IPC and PID namespaces (never the user
+// or cgroup namespace, CON-5, A-45), builds the include-directory copy in a
+// private copy of the mount namespace, moves itself into the container's
+// cgroup, and narrows the thread to the container's capability bounding set
+// with no_new_privs, the container's AppArmor exec profile and shadowFilter.
+// Last it forks nginx -t from that thread, so nginx is born in the
+// container's PID namespace and cgroup with the thread's confinement, and it
+// passes nginx's exit status on. The PID join applies to the thread's later
+// children only, which is why nginx is forked and not exec'd (A-43).
+//
+// testdata/docker/spike/probe/main.go carries copies of containerCgroups,
+// setExecAppArmor, setupProc, enterCgroups, dropSetupProc,
+// narrowCredentials and runNginxChild's ForkExec attributes, run on a real
+// container by WI 1.4. They must stay identical (TC-125).
+
+// cgMount is one cgroup or cgroup2 mount of /proc/self/mountinfo.
+type cgMount struct {
+	root, point, fstype string
+	opts                map[string]bool
+}
+
+// cgroupMounts reads the cgroup and cgroup2 mounts of /proc/self/mountinfo.
+func cgroupMounts() ([]cgMount, error) {
+	b, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	var ms []cgMount
+	for _, line := range strings.Split(string(b), "\n") {
+		pre, post, ok := strings.Cut(line, " - ")
+		if !ok {
+			continue
+		}
+		f, g := strings.Fields(pre), strings.Fields(post)
+		if len(f) < 5 || len(g) < 3 || (g[0] != "cgroup" && g[0] != "cgroup2") {
+			continue
+		}
+		m := cgMount{root: unescape(f[3]), point: unescape(f[4]), fstype: g[0], opts: map[string]bool{}}
+		for _, o := range strings.Split(g[2], ",") {
+			m.opts[o] = true
+		}
+		ms = append(ms, m)
+	}
+	return ms, nil
+}
+
+// unescape undoes mountinfo's octal escapes (\040 and the like).
+func unescape(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if n, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// containerCgroups is the helper's half of Data Flow 6 step 2.2: it selects
+// the lines of /proc/<pid>/cgroup to enter, opens each line's directory under
+// the helper's cgroup mounts (read from /proc/self/mountinfo), and returns the
+// lines and the open directories in the same order. The caller closes the
+// files after the child starts.
+func containerCgroups(pid int) (lines []string, dirs []*os.File, err error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		return nil, nil, err
+	}
+	mounts, err := cgroupMounts()
+	if err != nil {
+		return nil, nil, err
+	}
+	fail := func(err error) ([]string, []*os.File, error) {
+		for _, d := range dirs {
+			_ = d.Close() // read-only directory: a close error loses nothing
+		}
+		return nil, nil, err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			return fail(fmt.Errorf("cgroup line %q is malformed", line))
+		}
+		ctrls, path := parts[1], parts[2]
+		var m *cgMount
+		hasV1 := false
+		for i := range mounts {
+			if mounts[i].fstype == "cgroup" {
+				hasV1 = true
+			}
+		}
+		if ctrls == "" {
+			for i := range mounts {
+				if mounts[i].fstype == "cgroup2" {
+					m = &mounts[i]
+					break
+				}
+			}
+			if m == nil {
+				if hasV1 {
+					continue // hybrid mode's 0:: line, its hierarchy not mounted
+				}
+				return fail(fmt.Errorf("cgroup line %q: no cgroup2 mount", line))
+			}
+		} else {
+			for i := range mounts {
+				if mounts[i].fstype != "cgroup" {
+					continue
+				}
+				all := true
+				for _, c := range strings.Split(ctrls, ",") {
+					if !mounts[i].opts[c] {
+						all = false
+						break
+					}
+				}
+				if all {
+					m = &mounts[i]
+					break
+				}
+			}
+			if m == nil {
+				if strings.HasPrefix(ctrls, "name=") {
+					continue // a tracking-only hierarchy that is not mounted
+				}
+				return fail(fmt.Errorf("cgroup line %q: no mount for its controllers", line))
+			}
+		}
+		if !strings.HasPrefix(path, m.root) {
+			return fail(fmt.Errorf("cgroup line %q is outside the mount root %s", line, m.root))
+		}
+		dir := filepath.Join(m.point, strings.TrimPrefix(path, m.root))
+		f, err := os.OpenFile(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fail(fmt.Errorf("cgroup line %q: %w", line, err))
+		}
+		lines = append(lines, line)
+		dirs = append(dirs, f)
+	}
+	return lines, dirs, nil
+}
+
+// setExecAppArmor writes "exec <profile>" for the calling thread
+// (/proc/thread-self/attr/apparmor/exec, else attr/exec): runc's changeOnExec.
+func setExecAppArmor(profile string) error {
+	data := []byte("exec " + profile)
+	fd, err := unix.Open("/proc/thread-self/attr/apparmor/exec", unix.O_WRONLY|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		fd, err = unix.Open("/proc/thread-self/attr/exec", unix.O_WRONLY|unix.O_CLOEXEC, 0)
+	}
+	if err != nil {
+		return err
+	}
+	_, werr := unix.Write(fd, data)
+	cerr := unix.Close(fd)
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+// setupProc mounts a fresh procfs over /proc in the private copy (step 4.5)
+// and returns the st_dev of the container's procfs under it.
+func setupProc() (ctrProcDev uint64, err error) {
+	var sfs unix.Statfs_t
+	if err := unix.Statfs("/proc", &sfs); err != nil {
+		return 0, err
+	}
+	if sfs.Type != unix.PROC_SUPER_MAGIC {
+		return 0, fmt.Errorf("/proc is not a procfs (magic 0x%x)", sfs.Type)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat("/proc", &st); err != nil {
+		return 0, err
+	}
+	if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
+		return 0, err
+	}
+	return st.Dev, nil
+}
+
+// dropSetupProc detaches it and checks that /proc is ctrProcDev again (4.8).
+func dropSetupProc(ctrProcDev uint64) error {
+	if err := unix.Unmount("/proc", unix.MNT_DETACH); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Stat("/proc", &st); err != nil {
+		return err
+	}
+	if st.Dev != ctrProcDev {
+		return fmt.Errorf("/proc is st_dev %d after the detach, not the container's %d", st.Dev, ctrProcDev)
+	}
+	return nil
+}
+
+// enterCgroups writes getpid() to cgroup.procs under each directory fd, closes
+// them, and requires every line in /proc/self/cgroup (step 4.7).
+func enterCgroups(dirs []int, lines []string) error {
+	for i, fd := range dirs {
+		p, err := unix.Openat(fd, "cgroup.procs", unix.O_WRONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("cgroup %s: %w", lines[i], err)
+		}
+		_, werr := unix.Write(p, []byte(strconv.Itoa(unix.Getpid())))
+		cerr := unix.Close(p)
+		if werr != nil {
+			return fmt.Errorf("cgroup %s: %w", lines[i], werr)
+		}
+		if cerr != nil {
+			return fmt.Errorf("cgroup %s: %w", lines[i], cerr)
+		}
+		if err := unix.Close(fd); err != nil {
+			return fmt.Errorf("cgroup %s: %w", lines[i], err)
+		}
+	}
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		have[l] = true
+	}
+	for _, l := range lines {
+		if !have[l] {
+			return fmt.Errorf("cgroup line %s is not in /proc/self/cgroup", l)
+		}
+	}
+	return nil
+}
+
+// fdHygiene marks every fd above 2 close-on-exec (F12): the image's binary
+// runs in the container's confinement but is a child of a host-namespace
+// process, so an inherited host directory fd would be a way out of the
+// container's root. Before Linux 5.11 (EINVAL or ENOSYS) it walks
+// /proc/self/fd, which the setup procfs makes readable.
+func fdHygiene() error {
+	err := unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC)
+	if err == nil || (!errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOSYS)) {
+		return err
+	}
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil || fd <= 2 {
+			continue
+		}
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil && !errors.Is(err, unix.EBADF) {
+			return err
+		}
+	}
+	return nil
+}
+
+// narrowCredentials: no_new_privs, ambient cleared, bounding set = capBnd,
+// effective = permitted = capBnd, inheritable 0 (step 4.9).
+func narrowCredentials(capBnd uint64, capLast int) error {
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("no_new_privs: %w", err)
+	}
+	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil {
+		return fmt.Errorf("clearing the ambient set: %w", err)
+	}
+	for c := 0; c <= capLast; c++ {
+		if capBnd&(1<<uint(c)) != 0 {
+			continue
+		}
+		if err := unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(c), 0, 0, 0); err != nil {
+			return fmt.Errorf("dropping capability %d from the bounding set: %w", c, err)
+		}
+	}
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	data := [2]unix.CapUserData{
+		{Effective: uint32(capBnd), Permitted: uint32(capBnd)},
+		{Effective: uint32(capBnd >> 32), Permitted: uint32(capBnd >> 32)},
+	}
+	if err := unix.Capset(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("capset: %w", err)
+	}
+	return nil
+}
+
+// termGuard is the docker shadow child's SIGTERM guard (Data Flow 6 step 4,
+// "The guard"; A-50, the user's decision of 2026-11-30). The helper starts
+// the child with Pdeathsig SIGTERM, and nginx is forked with no death signal
+// (Go's pre-exec getppid() check would kill a child born in another PID
+// namespace, WI 1.4), so when the helper dies it is this guard that kills
+// and reaps nginx. Signals belong to the process, so there is one:
+// shadowGuard. One mechanism, a flag checked after the fork: mu is held only
+// briefly, never across ForkExec or a wait.
+type termGuard struct {
+	mu      sync.Mutex
+	stopped bool // a SIGTERM has arrived
+	pid     int  // nginx's host PID: published by forked, withdrawn by exited; else 0
+}
+
+var shadowGuard termGuard
+
+// installTermGuard calls signal.Notify for SIGTERM, never stopped, and starts
+// the handler. Under mu the handler sets stopped and, when a PID is
+// published, sends kill(pid, SIGKILL) (ESRCH ignored). It never waits and
+// never exits the process. Kill target: nginx's host PID, not the group the
+// child leads, which a kill would end before it reaped nginx. Without this
+// call shadowGuard never changes (TC-134's no-term-guard control, TC-136's
+// no-guard scenario).
+//
+// The handler runs on another thread than the locked one. That thread keeps
+// the child's original credentials, with no filter and no AppArmor exec
+// label, and is in the host's PID namespace, as every thread of the child
+// is (A-43), so the PID ForkExec returned names nginx there. The handler
+// goroutine lives as long as the process: the child exits right after the
+// fork and relay, and an unstopped Notify is what keeps a later SIGTERM from
+// taking the default action.
+func installTermGuard() {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM)
+	go func() {
+		for range sigs {
+			shadowGuard.terminate()
+		}
+	}()
+}
+
+// terminate is the handler's body: it records the SIGTERM and kills a
+// published nginx.
+func (g *termGuard) terminate() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stopped = true
+	if g.pid > 0 {
+		// The PID is published only while nginx is unreaped, so it names
+		// nginx. ESRCH is ignored, and no other error leaves anything to do
+		// here: the locked thread's wait ends with nginx either way.
+		_ = syscall.Kill(g.pid, syscall.SIGKILL)
+	}
+}
+
+// stopping reports, under mu, whether a SIGTERM has arrived. runNginxChild
+// checks it right before ForkExec, and forks nothing when it is true.
+func (g *termGuard) stopping() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stopped
+}
+
+// forked publishes pid under mu, unless a SIGTERM arrived during the fork.
+// Then it returns false, and the caller kills pid, waits for it and stops.
+func (g *termGuard) forked(pid int) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return false
+	}
+	g.pid = pid
+	return true
+}
+
+// exited withdraws the PID under mu. The caller calls it after waitid(WNOWAIT)
+// saw nginx exit and before Wait4 reaps it, so the handler never kills a PID
+// that Wait4 has reaped.
+func (g *termGuard) exited() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pid = 0
+}
+
+// errShadowStopped and shadowTermExit end the child after a SIGTERM: a last
+// line "error <text>" on fd 3, nothing on fds 1 and 2, and exit status 143
+// (128 + SIGTERM; the child's error exit is 1). Tests read the constant,
+// never a typed number.
+var errShadowStopped = errors.New("the shadow test's child received SIGTERM")
+
+const shadowTermExit = 143
+
+// Test-only hooks: nil in production, set only from _test.go files, like the
+// pidfdOpen and managedUID seams. runNginxChild calls beforeNginxFork right
+// before the guard's check before the fork, and afterNginxForkReturn right
+// after ForkExec returns and before forked(pid) (TC-136).
+var (
+	beforeNginxFork      func()
+	afterNginxForkReturn func(pid int)
+)
+
+// statusReported marks an error whose "error" status line runNginxChild has
+// already written on fd 3, so shadowChild writes no second one.
+type statusReported struct{ err error }
+
+func (e statusReported) Error() string { return e.err.Error() }
+func (e statusReported) Unwrap() error { return e.err }
+
+// nginxForkAttr is runNginxChild's ForkExec attributes (Data Flow 6 step
+// 4.11): only fds 0, 1 and 2 cross (the helper's output pipes and its
+// /dev/null; F12), the cwd is the container's root, the environment is
+// nginxEnv(), and Sys is nil. No Pdeathsig: with it, Go's forked child
+// compares getppid() with its parent's PID before execve, and a child born
+// in the container's PID namespace reads 0 and kills itself (A-2; Go 1.26.11
+// src/syscall/exec_linux.go lines 281-282 and 549-561; Replanning (spike,
+// WI 1.4)). No other SysProcAttr field either: UseCgroupFD would make Go
+// fork with clone3, which shadowFilter answers ENOSYS (A-44, A-45).
+func nginxForkAttr() *syscall.ProcAttr {
+	return &syscall.ProcAttr{
+		Dir:   "/",
+		Env:   nginxEnv(),
+		Files: []uintptr{0, 1, 2},
+	}
+}
+
+// runNginxChild forks nginx -t from the calling (locked) thread with
+// syscall.ForkExec (Files 0, 1, 2; Dir "/"; Sys nil, so no Pdeathsig: Go's
+// pre-exec getppid() check would kill a child born in another PID namespace,
+// WI 1.4) and waits for it on the same goroutine (steps 4.11 and 4.12). In
+// order: beforeNginxFork, shadowGuard.stopping(), ForkExec,
+// afterNginxForkReturn(pid), shadowGuard.forked(pid), the exec line on
+// status, waitid(WNOWAIT), shadowGuard.exited(), Wait4. A failure after the
+// fork kills nginx before the wait. It writes on status only, never on fds 1
+// and 2. After a SIGTERM, once nginx is reaped or was never forked, it writes
+// the last line "error <errShadowStopped>" on status and returns
+// (shadowTermExit, errShadowStopped).
+//
+// On a normal exit of nginx the exit code is nginx's, and nothing follows
+// the exec line: the helper reads "exec, then the exit code" as the verdict.
+// Any other error is returned as statusReported, its "error" line written,
+// with exit code 1.
+//
+// Between the fork and the reap nothing is written on fds 1 and 2: their
+// reader is the helper, and Go ends a process that writes to a broken pipe
+// on fd 1 or 2 with SIGPIPE (Go 1.26.11 src/os/signal/doc.go), which would
+// kill the child before it could kill nginx.
+func runNginxChild(nginx string, status io.Writer) (exitCode int, err error) {
+	if beforeNginxFork != nil {
+		beforeNginxFork()
+	}
+	if shadowGuard.stopping() {
+		return shadowStop(status)
+	}
+	pid, err := syscall.ForkExec(nginx, []string{nginx, "-t"}, nginxForkAttr())
+	if err != nil {
+		if shadowGuard.stopping() {
+			return shadowStop(status)
+		}
+		if errors.Is(err, syscall.EAGAIN) {
+			return 1, reportStatus(status, fmt.Errorf("the nginx binary %s cannot be run: %v (the container's "+
+				"pids limit may be reached)", nginx, err))
+		}
+		return 1, reportStatus(status, fmt.Errorf("the nginx binary %s cannot be run: %v", nginx, err))
+	}
+	if afterNginxForkReturn != nil {
+		afterNginxForkReturn(pid)
+	}
+	if !shadowGuard.forked(pid) {
+		// A SIGTERM landed while ForkExec ran: the handler found no PID to
+		// kill. ForkExec returned after nginx's exec, so this reaches nginx.
+		killUnreaped(pid)
+		_, _ = reapNginx(pid) // the stop is the outcome: a reap error changes nothing the helper reads
+		return shadowStop(status)
+	}
+	if _, werr := io.WriteString(status, shadowExec+"\n"); werr != nil {
+		killUnreaped(pid)
+		_, rerr := reapNginx(pid)
+		if shadowGuard.stopping() {
+			return shadowStop(status)
+		}
+		return 1, reportStatus(status, errors.Join(fmt.Errorf("status: %w", werr), rerr))
+	}
+	ws, err := reapNginx(pid)
+	switch {
+	case shadowGuard.stopping():
+		return shadowStop(status)
+	case err != nil:
+		return 1, reportStatus(status, err)
+	case ws.Signaled():
+		name := unix.SignalName(ws.Signal())
+		if name == "" {
+			name = strconv.Itoa(int(ws.Signal()))
+		}
+		return 1, reportStatus(status, fmt.Errorf("the shadow nginx -t was killed by signal %s", name))
+	}
+	return ws.ExitStatus(), nil
+}
+
+// reapNginx waits for nginx on the locked goroutine, in three calls, each
+// retried on EINTR: waitid(P_PID, pid, WEXITED|WNOWAIT) until nginx exits,
+// without reaping it; then shadowGuard.exited(), which withdraws the PID
+// from the handler; then Wait4, which reaps it. So the handler can kill only
+// an unreaped nginx. A waitid failure kills nginx first, so Wait4 never
+// waits on a running one; Wait4 runs on every path.
+func reapNginx(pid int) (syscall.WaitStatus, error) {
+	var info unix.Siginfo
+	werr := ignoringEINTR(func() error {
+		return unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+	})
+	if werr != nil {
+		killUnreaped(pid)
+		werr = fmt.Errorf("waiting for the shadow nginx -t: %w", werr)
+	}
+	shadowGuard.exited()
+	var ws syscall.WaitStatus
+	rerr := ignoringEINTR(func() error {
+		_, err := syscall.Wait4(pid, &ws, 0, nil)
+		return err
+	})
+	if rerr != nil {
+		rerr = fmt.Errorf("reaping the shadow nginx -t: %w", rerr)
+	}
+	return ws, errors.Join(werr, rerr)
+}
+
+// killUnreaped sends SIGKILL to the forked nginx, which the caller has not
+// reaped, so its PID cannot name another process. An error means it is
+// already gone, and the wait that follows ends either way.
+func killUnreaped(pid int) {
+	_ = syscall.Kill(pid, syscall.SIGKILL) // ESRCH: already exited; the wait reaps it
+}
+
+// shadowStop ends the child after a SIGTERM (the guard's stop): the last
+// status line names errShadowStopped. A write error is ignored: an EPIPE
+// means the helper is dead, and there is no one left to tell.
+func shadowStop(status io.Writer) (int, error) {
+	_, _ = io.WriteString(status, shadowError+" "+errShadowStopped.Error()+"\n") // EPIPE: the helper is gone
+	return shadowTermExit, errShadowStopped
+}
+
+// reportStatus writes err as the last "error" status line and returns it as
+// statusReported. A write error is joined to err, which shadowChild then
+// reports on stderr.
+func reportStatus(status io.Writer, err error) error {
+	if _, werr := io.WriteString(status, shadowError+" "+strings.ReplaceAll(err.Error(), "\n", " ")+"\n"); werr != nil {
+		err = errors.Join(err, fmt.Errorf("status: %w", werr))
+	}
+	return statusReported{err}
+}
+
+// shadowExecNginxDocker is the docker child path, Data Flow 6 step 4. Its
+// first call is installTermGuard(), before runtime.LockOSThread(). The
+// thread it locks joins the container and narrows its credentials, so it
+// is never unlocked (joinContainer's locked-thread contract): it ends with
+// the process. It returns nginx's exit code, or a step's error, after which
+// nothing was forked; each step's error is named.
+func shadowExecNginxDocker(dir string, status io.Writer) (exitCode int, err error) {
+	installTermGuard()
+	runtime.LockOSThread()
+	in, err := readShadowInput(dir)
+	if err != nil {
+		return 1, err
+	}
+	if in.Docker == nil {
+		return 1, fmt.Errorf("%s has no docker member", shadowInputFile)
+	}
+	d := *in.Docker
+	ctrProcDev, err := dockerShadowCopy(dir, in)
+	if err != nil {
+		return 1, err
+	}
+	dirs := make([]int, len(d.Cgroups))
+	for i := range dirs {
+		dirs[i] = shadowCgroupFd + i
+	}
+	if err := enterCgroups(dirs, d.Cgroups); err != nil {
+		return 1, fmt.Errorf("entering the container's cgroup: %w", err)
+	}
+	if err := fdHygiene(); err != nil {
+		return 1, fmt.Errorf("marking every descriptor above 2 close-on-exec: %w", err)
+	}
+	if err := dropSetupProc(ctrProcDev); err != nil {
+		return 1, fmt.Errorf("detaching the setup procfs: %w", err)
+	}
+	if err := narrowCredentials(d.CapBnd, d.CapLast); err != nil {
+		return 1, fmt.Errorf("narrowing the credentials to the container's bounding set %016x: %w", d.CapBnd, err)
+	}
+	if err := installShadowFilter(); err != nil {
+		return 1, fmt.Errorf("installing the shadow seccomp filter: %w", err)
+	}
+	return runNginxChild(in.Nginx, status)
+}
+
+// dockerShadowCopy runs Data Flow 6 steps 4.1 to 4.6 on the locked thread:
+// it opens the candidate and the host includeDir, sets the AppArmor exec
+// profile, joins the container, opens the container's includeDir under the
+// container's own /proc and checks it is the host includeDir's bind, mounts
+// the setup procfs, and builds the copy on a tmpfs over the container's
+// includeDir in the private mount namespace. It returns the st_dev of the
+// container's procfs for dropSetupProc. Every file it opens is closed when
+// it returns.
+func dockerShadowCopy(dir string, in shadowInput) (ctrProcDev uint64, err error) {
+	d := in.Docker
+	candidate, err := os.OpenFile(filepath.Join(dir, shadowCandidateFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, fmt.Errorf("the candidate: %w", err)
+	}
+	defer candidate.Close()
+	host, err := shadowOpenDir(unix.AT_FDCWD, in.IncludeDir, false)
+	if err != nil {
+		return 0, fmt.Errorf("includeDir %s cannot be opened as a directory (not through a symlink): %w",
+			in.IncludeDir, err)
+	}
+	defer unix.Close(host)
+	var hostSt unix.Stat_t
+	if err := unix.Fstat(host, &hostSt); err != nil {
+		return 0, fmt.Errorf("includeDir %s: %w", in.IncludeDir, err)
+	}
+
+	if d.AppArmor != "" {
+		if err := setExecAppArmor(d.AppArmor); errors.Is(err, unix.ENOENT) {
+			return 0, fmt.Errorf("setting the AppArmor exec profile %s: %w (the profile is not loaded)", d.AppArmor, err)
+		} else if err != nil {
+			return 0, fmt.Errorf("setting the AppArmor exec profile %s: %w", d.AppArmor, err)
+		}
+	}
+
+	jerr := joinContainer(nsFiles{mnt: shadowNSFd, net: shadowNSFd + 1, uts: shadowNSFd + 2, ipc: shadowNSFd + 3,
+		pid: shadowNSFd + 4})
+	var cerr error
+	for fd := shadowNSFd; fd < shadowCgroupFd; fd++ {
+		cerr = errors.Join(cerr, unix.Close(fd))
+	}
+	switch {
+	case errors.Is(jerr, unix.EPERM):
+		return 0, fmt.Errorf("joining the container: %w (the shadow test needs root, with CAP_SYS_ADMIN)", jerr)
+	case jerr != nil:
+		return 0, fmt.Errorf("joining the container: %w", jerr)
+	case cerr != nil:
+		return 0, fmt.Errorf("closing the container's namespace descriptors: %w", cerr)
+	}
+
+	// Under the container's own /proc, before the setup procfs: a path
+	// through /proc never reaches a host process (F29).
+	inc, err := shadowOpenDir(unix.AT_FDCWD, d.ContainerIncludeDir, false)
+	if err != nil {
+		return 0, fmt.Errorf("the container's includeDir %s cannot be opened as a directory (not through a "+
+			"symlink): %w", d.ContainerIncludeDir, err)
+	}
+	defer unix.Close(inc)
+	var incSt unix.Stat_t
+	if err := unix.Fstat(inc, &incSt); err != nil {
+		return 0, fmt.Errorf("the container's includeDir %s: %w", d.ContainerIncludeDir, err)
+	}
+	if incSt.Dev != hostSt.Dev || incSt.Ino != hostSt.Ino {
+		return 0, fmt.Errorf("the container's includeDir %s is not includeDir %s: device and inode differ "+
+			"(%d:%d, not %d:%d)", d.ContainerIncludeDir, in.IncludeDir, incSt.Dev, incSt.Ino, hostSt.Dev, hostSt.Ino)
+	}
+
+	ctrProcDev, err = setupProc()
+	if err != nil {
+		return 0, fmt.Errorf("mounting the setup procfs: %w", err)
+	}
+	if err := unix.Mount("tmpfs", fdPath(inc), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV,
+		fmt.Sprintf("size=%d,mode=0700", in.SizeBytes)); err != nil {
+		return 0, fmt.Errorf("mount the shadow tmpfs on the container's includeDir %s: %w", d.ContainerIncludeDir, err)
+	}
+	shadow, err := shadowOpenDir(unix.AT_FDCWD, d.ContainerIncludeDir, false)
+	if err != nil {
+		return 0, fmt.Errorf("open the shadow tmpfs: %w", err)
+	}
+	defer unix.Close(shadow)
+	var sfs unix.Statfs_t
+	if err := unix.Fstatfs(shadow, &sfs); err != nil {
+		return 0, fmt.Errorf("the shadow tmpfs: %w", err)
+	}
+	if sfs.Type != unix.TMPFS_MAGIC {
+		return 0, fmt.Errorf("the container's includeDir %s is not the shadow tmpfs after its mount (magic 0x%x)",
+			d.ContainerIncludeDir, sfs.Type)
+	}
+	if err := unix.Fchown(shadow, int(incSt.Uid), int(incSt.Gid)); err != nil {
+		return 0, fmt.Errorf("the shadow's owner: %w", err)
+	}
+	if err := unix.Fchmod(shadow, incSt.Mode&0o7777); err != nil {
+		return 0, fmt.Errorf("the shadow's mode: %w", err)
+	}
+	if err := copyTopLevel(inc, shadow, in); err != nil {
+		return 0, shadowFull(err, in)
+	}
+	if err := placeCandidateFrom(candidate, shadow, in.Name); err != nil {
+		return 0, shadowFull(err, in)
+	}
+	return ctrProcDev, nil
+}

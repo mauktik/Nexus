@@ -8,15 +8,27 @@
 // TC-130, TC-131, TC-ERR33, TC-ERR34,
 // TC-ERR35, TC-ERR36, TC-ERR38, TC-ERR39,
 // TC-ERR40, TC-ERR41, TC-ERR42.
-// Owner work items: 5.2, 5.3. Each test's body comment is the case's
-// Setup, Steps and Expected; the owning developer writes the
-// test from it once the symbols it names exist and deletes the t.Skip
-// line. An un-skipped passing test is the GREEN signal (test-strategy.md,
+// Owner work items: 5.2, 5.3. WI 5.2 has written TC-84 and TC-122. Each
+// other test's body comment is the case's Setup, Steps and Expected; the
+// owning developer writes the test from it once the symbols it names exist
+// and deletes the t.Skip line. An un-skipped passing test is the GREEN signal (test-strategy.md,
 // RED Stub Style).
 
 package nginx
 
-import "testing"
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
 
 // nginx-docker-runtime TC-79: whatIf in docker mode runs nginx -t inside the container's namespaces
 // Owner WI 5.3. Type: integration (T0-root). Requirements: FR-11, OQ-3 (revised), A-3 (D-13).
@@ -153,38 +165,127 @@ func TestDockerShadowRepeated(t *testing.T) {
 
 // nginx-docker-runtime TC-84: readShadowInput validates the docker member
 // Owner WI 5.2. Type: unit. Requirements: FR-11 (D-13).
+//
+// Every row runs readShadowInput in a re-exec of the test binary
+// (readShadowInputEnv, dispatched at the top of this test, as
+// TestPidfdSignal re-execs itself), started with ExtraFiles so that fds 9
+// onward are as the row says: readShadowInput checks them for a docker
+// member, and the test process's own fds there are whatever it has open.
 func TestReadShadowInputDocker(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-84 (WI 5.2)")
-
-	// Setup:
-	//   - The valid `shadow.json` has `containerIncludeDir` `/etc/nginx/conf.d`, `capBnd` from
-	//     `proc-master.txt`'s `cap_bnd`, `capLast` from the test host's
-	//     `/proc/sys/kernel/cap_last_cap`, `cgroups` from `proc-master.txt`'s `cgroup` split on `;`
-	//     (real-shape sources), and `appArmor` `docker-default`.
-	//   - Variants, one field changed each:
-	//     - `containerIncludeDir` relative, and `/etc/nginx/../x`;
-	//     - `capLast` -1 and 64 (refused), 0 and 63 (accepted);
-	//     - `includeDir` relative;
-	//     - `cgroups` empty, and 17 lines (refused); 1 line and 16 lines (accepted);
-	//     - a `cgroups` line `0::relative`, `0::/a/../b`, `0:/x` (two fields), and one holding a NUL
-	//       (refused);
-	//     - `appArmor` `unconfined`, 256 bytes, one holding a newline, and one holding a NUL (refused);
-	//       `""` and 255 bytes (accepted);
-	//     - no `docker` member.
-	//   - The fd-count rows run `readShadowInput` in a re-exec of the test binary (`TestMain` entry
-	//     `NEXUS_READ_SHADOW_INPUT=<path>`), started with `ExtraFiles` so that fds 9 onward are as the
-	//     row says, with a two-line `cgroups`:
-	//     - fds 9 and 10 are directories (accepted);
-	//     - fd 10 is not open (refused, naming fd 10);
-	//     - fd 10 is a regular file (refused, naming fd 10 and "not a directory").
-	// Steps:
-	//   1. Read each variant.
-	// Expected:
-	//   - The valid one decodes, with every field equal to its source.
-	//   - Each refused variant is refused, naming the field, the line or the fd. Each accepted boundary
-	//     decodes.
-	//   - With no `docker` member, the host path is selected and the host fields decode exactly as at
-	//     the base.
+	if dir := os.Getenv(readShadowInputEnv); dir != "" {
+		readShadowInputChild(dir)
+		return
+	}
+	base := validShadowDoc(t)
+	src := base["docker"].(map[string]any)
+	lines := func(n int) []any {
+		out := make([]any, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("%d:name=nexus%d:/docker/placeholder", i+1, i)
+		}
+		return out
+	}
+	dirs := func(n int) []string { return slices.Repeat([]string{"dir"}, n) }
+	type row struct {
+		name  string
+		edit  func(doc, docker map[string]any)
+		fds   []string
+		names string // the refusal names this; "" accepts
+	}
+	setD := func(k string, v any) func(_, d map[string]any) { return func(_, d map[string]any) { d[k] = v } }
+	rows := []row{
+		{"valid", func(_, _ map[string]any) {}, nil, ""},
+		{"containerIncludeDir relative", setD("containerIncludeDir", "etc/nginx/conf.d"), nil, "containerIncludeDir"},
+		{"containerIncludeDir not clean", setD("containerIncludeDir", "/etc/nginx/../x"), nil, "containerIncludeDir"},
+		{"capLast -1", setD("capLast", -1), nil, "capLast"},
+		{"capLast 64", setD("capLast", 64), nil, "capLast"},
+		{"capLast 0", setD("capLast", 0), nil, ""},
+		{"capLast 63", setD("capLast", 63), nil, ""},
+		{"includeDir relative", func(doc, _ map[string]any) { doc["includeDir"] = "srv/conf.d" }, nil, "includeDir"},
+		{"cgroups empty", setD("cgroups", []any{}), nil, "cgroups"},
+		{"cgroups 17 lines", setD("cgroups", lines(17)), nil, "cgroups"},
+		{"cgroups 1 line", setD("cgroups", lines(1)), dirs(1), ""},
+		{"cgroups 16 lines", setD("cgroups", lines(16)), dirs(16), ""},
+		{"cgroups line relative", setD("cgroups", []any{"0::relative"}), nil, "0::relative"},
+		{"cgroups line not clean", setD("cgroups", []any{"0::/a/../b"}), nil, "0::/a/../b"},
+		{"cgroups line of two fields", setD("cgroups", []any{"0:/x"}), nil, "0:/x"},
+		{"cgroups line with a NUL", setD("cgroups", []any{"0::/a\x00b"}), nil, "NUL"},
+		{"appArmor unconfined", setD("appArmor", "unconfined"), nil, "appArmor"},
+		{"appArmor 256 bytes", setD("appArmor", strings.Repeat("a", 256)), nil, "appArmor"},
+		{"appArmor with a newline", setD("appArmor", "docker-default\nexec x"), nil, "appArmor"},
+		{"appArmor with a NUL", setD("appArmor", "docker\x00default"), nil, "appArmor"},
+		{"appArmor empty", setD("appArmor", ""), nil, ""},
+		{"appArmor 255 bytes", setD("appArmor", strings.Repeat("a", 255)), nil, ""},
+		{"fds 9 and 10 directories", setD("cgroups", lines(2)), []string{"dir", "dir"}, ""},
+		{"fd 10 not open", setD("cgroups", lines(2)), []string{"dir", "none"}, "fd 10"},
+		{"fd 10 a regular file", setD("cgroups", lines(2)), []string{"dir", "file"}, "fd 10"},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			doc := cloneDoc(base)
+			r.edit(doc, doc["docker"].(map[string]any))
+			fds := r.fds
+			if fds == nil {
+				fds = dirs(len(doc["docker"].(map[string]any)["cgroups"].([]any)))
+			}
+			in, msg := readInChild(t, doc, fds)
+			switch {
+			case r.names == "" && msg != "":
+				t.Fatalf("refused: %s", msg)
+			case r.names != "" && msg == "":
+				t.Fatalf("accepted; want a refusal naming %q", r.names)
+			case r.names != "" && !strings.Contains(msg, r.names):
+				t.Fatalf("refused with %q, which does not name %q", msg, r.names)
+			}
+			if r.name == "fd 10 a regular file" && !strings.Contains(msg, "not a directory") {
+				t.Errorf("refused with %q, want it to say not a directory", msg)
+			}
+			if r.name == "valid" {
+				want := dockerShadowInput{ContainerIncludeDir: src["containerIncludeDir"].(string),
+					CapBnd: src["capBnd"].(uint64), CapLast: src["capLast"].(int), AppArmor: "docker-default"}
+				for _, l := range src["cgroups"].([]any) {
+					want.Cgroups = append(want.Cgroups, l.(string))
+				}
+				if in.Docker == nil || !reflect.DeepEqual(*in.Docker, want) {
+					t.Errorf("decoded docker %+v, want %+v", in.Docker, want)
+				}
+				checkShadowHostFields(t, in, base)
+			}
+		})
+	}
+	t.Run("no docker member", func(t *testing.T) {
+		doc := cloneDoc(base)
+		delete(doc, "docker")
+		in, msg := readInChild(t, doc, nil)
+		if msg != "" {
+			t.Fatalf("refused: %s", msg)
+		}
+		if in.Docker != nil {
+			t.Errorf("Docker is %+v, want nil: the host path", in.Docker)
+		}
+		checkShadowHostFields(t, in, base)
+		dir := t.TempDir()
+		b, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, shadowInputFile), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if dockerShadowRequested(dir) {
+			t.Error("dockerShadowRequested selects the docker path for a shadow.json with no docker member")
+		}
+		b, err = json.Marshal(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, shadowInputFile), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !dockerShadowRequested(dir) {
+			t.Error("dockerShadowRequested does not select the docker path for a shadow.json with a docker member")
+		}
+	})
 }
 
 // nginx-docker-runtime TC-ERR33: A container include directory that is not the host includeDir is
@@ -396,32 +497,214 @@ func TestDockerShadowConfinement(t *testing.T) {
 // an unknown field is refused
 // Owner WI 5.2. Type: unit. Requirements: FR-11 (D-13).
 func TestShadowInputDockerKeySet(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-122 (WI 5.2)")
+	base := validShadowDoc(t)
+	src := base["docker"].(map[string]any)
 
-	// Setup: TC-84's valid docker `shadow.json` (real-shape sources: `proc-master.txt`'s `cap_bnd` and
-	// `cgroup`, the host's `cap_last_cap`). Variants:
-	//   - the valid one;
-	//   - with `"maskedPaths": []` added to `docker` (D-12's rejected mask replay);
-	//   - with `"processLabel": "system_u:system_r:svirt_lxc_net_t:s0"` added to `docker` (SELinux is
-	//     refused by the helper, never staged, A-49);
-	//   - with `capBnd` as a JSON string;
-	//   - with `cgroups` as a single string instead of a list.
-	// Steps:
-	//   1. Marshal a populated `dockerShadowInput` with a non-empty `AppArmor`, and decode it into
-	//     `map[string]any`. Marshal it again with `AppArmor` empty.
-	//   2. Read each variant with `readShadowInput`.
-	// Expected:
-	//   - Step 1's keys are exactly `containerIncludeDir`, `capBnd`, `capLast`, `cgroups` and
-	//     `appArmor`. With `AppArmor` empty, `appArmor` is absent (`omitempty`), and the other four
-	//     remain.
-	//   - The valid one decodes, `capBnd` equals the parsed `cap_bnd` value, and `cgroups` equals the
-	//     `cgroup` lines in order.
-	//   - Each unknown-field variant is refused by the strict decoder (`decodeStrict`), and the error
-	//     names the field (`maskedPaths` or `processLabel`).
-	//   - The string `capBnd` is refused, naming `capBnd`, and the string `cgroups` is refused, naming
-	//     `cgroups`.
-	//   - Host-mode `shadow.json` (no `docker` member) still decodes to exactly the base fields
-	//     (TC-12).
+	// Step 1: the wire keys.
+	keys := func(d dockerShadowInput) []string {
+		b, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return slices.Sorted(maps.Keys(m))
+	}
+	d := dockerShadowInput{ContainerIncludeDir: "/etc/nginx/conf.d", CapBnd: 1, CapLast: 40,
+		Cgroups: []string{"0::/x"}, AppArmor: "docker-default"}
+	if got, want := keys(d), []string{"appArmor", "capBnd", "capLast", "cgroups", "containerIncludeDir"}; !slices.Equal(got, want) {
+		t.Errorf("dockerShadowInput's keys are %q, want %q", got, want)
+	}
+	d.AppArmor = ""
+	if got, want := keys(d), []string{"capBnd", "capLast", "cgroups", "containerIncludeDir"}; !slices.Equal(got, want) {
+		t.Errorf("with AppArmor empty the keys are %q, want %q (appArmor omitted)", got, want)
+	}
+
+	// Step 2: each variant through readShadowInput.
+	nLines := len(src["cgroups"].([]any))
+	fds := slices.Repeat([]string{"dir"}, nLines)
+	in, msg := readInChild(t, base, fds)
+	if msg != "" {
+		t.Fatalf("the valid shadow.json is refused: %s", msg)
+	}
+	if in.Docker == nil || in.Docker.CapBnd != src["capBnd"].(uint64) {
+		t.Errorf("capBnd decodes as %+v, want %#x (proc-master.txt's cap_bnd)", in.Docker, src["capBnd"])
+	} else {
+		var want []string
+		for _, l := range src["cgroups"].([]any) {
+			want = append(want, l.(string))
+		}
+		if !slices.Equal(in.Docker.Cgroups, want) {
+			t.Errorf("cgroups decode as %q, want proc-master.txt's lines %q", in.Docker.Cgroups, want)
+		}
+	}
+	for _, v := range []struct {
+		name, key string
+		value     any
+	}{
+		{"maskedPaths", "maskedPaths", []any{}},
+		{"processLabel", "processLabel", "system_u:system_r:svirt_lxc_net_t:s0"},
+		{"capBnd", "capBnd", fmt.Sprintf("%016x", src["capBnd"])},
+		{"cgroups", "cgroups", src["cgroups"].([]any)[0]},
+	} {
+		doc := cloneDoc(base)
+		doc["docker"].(map[string]any)[v.key] = v.value
+		if _, msg := readInChild(t, doc, fds); !strings.Contains(msg, v.name) {
+			t.Errorf("docker with %s %v: %q, want a refusal naming %s", v.key, v.value, msg, v.name)
+		}
+	}
+	host := cloneDoc(base)
+	delete(host, "docker")
+	in, msg = readInChild(t, host, nil)
+	if msg != "" || in.Docker != nil {
+		t.Fatalf("host-mode shadow.json: %+v, %q; want the base fields and no docker member", in, msg)
+	}
+	checkShadowHostFields(t, in, base)
+}
+
+// readShadowInputEnv makes a re-exec of the test binary run readShadowInput
+// on the directory it names and write the result there (TC-84, TC-122).
+const readShadowInputEnv = "NEXUS_READ_SHADOW_INPUT"
+
+// readShadowResult is what the re-exec writes: the input read, or the
+// refusal.
+type readShadowResult struct {
+	In  shadowInput `json:"in"`
+	Err string      `json:"err"`
+}
+
+// readShadowInputChild is the re-exec's body. It never returns.
+func readShadowInputChild(dir string) {
+	in, err := readShadowInput(dir)
+	res := readShadowResult{In: in}
+	if err != nil {
+		res.Err = err.Error()
+	}
+	b, err := json.Marshal(res)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(dir, "result.json"), b, 0o600)
+	}
+	if err != nil {
+		os.Exit(3)
+	}
+	os.Exit(0)
+}
+
+// readInChild writes doc as shadow.json and runs readShadowInput on it in a
+// re-exec whose fds 3 to 8 are /dev/null and whose fds 9 onward are, in
+// order, a directory ("dir"), a regular file ("file") or closed ("none").
+// It returns the input read, or the refusal's text.
+func readInChild(t *testing.T, doc map[string]any, fds []string) (shadowInput, string) {
+	t.Helper()
+	dir := t.TempDir()
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, shadowInputFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	open := func(p string) *os.File {
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	plain := filepath.Join(dir, "plain")
+	if err := os.WriteFile(plain, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var extra []*os.File
+	for range shadowCgroupFd - shadowStatusFd {
+		extra = append(extra, open(os.DevNull))
+	}
+	for _, k := range fds {
+		switch k {
+		case "dir":
+			extra = append(extra, open(t.TempDir()))
+		case "file":
+			extra = append(extra, open(plain))
+		default:
+			extra = append(extra, nil) // closed in the re-exec
+		}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestReadShadowInputDocker$", "-test.count=1")
+	// A race build sleeps a second at a zero exit (GORACE atexit_sleep_ms);
+	// the re-exec runs no goroutine of its own to race.
+	cmd.Env = append(os.Environ(), readShadowInputEnv+"="+dir,
+		"GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
+	cmd.ExtraFiles = extra
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the readShadowInput re-exec: %v\n%s", err, out)
+	}
+	b, err = os.ReadFile(filepath.Join(dir, "result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res readShadowResult
+	if err := json.Unmarshal(b, &res); err != nil {
+		t.Fatal(err)
+	}
+	return res.In, res.Err
+}
+
+// validShadowDoc is TC-84's valid docker shadow.json, as a document the
+// rows edit: capBnd and the cgroups lines from WI 1.4's proc-master.txt
+// (real-shape sources), capLast from this host.
+func validShadowDoc(t *testing.T) map[string]any {
+	t.Helper()
+	d := loadSpike(spikeDir(t))
+	capBnd, err := strconv.ParseUint(d.v("proc-master.txt", "cap_bnd"), 16, 64)
+	if err != nil {
+		t.Fatalf("proc-master.txt cap_bnd: %v", err)
+	}
+	b, err := os.ReadFile("/proc/sys/kernel/cap_last_cap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capLast, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cgroups []any
+	for _, l := range strings.Split(d.v("proc-master.txt", "cgroup"), ";") {
+		cgroups = append(cgroups, l)
+	}
+	return map[string]any{
+		"includeDir": "/srv/nexus-test/conf.d",
+		"nginx":      "/usr/sbin/nginx",
+		"name":       "site.conf",
+		"sizeBytes":  int64(1 << 20),
+		"docker": map[string]any{
+			"containerIncludeDir": "/etc/nginx/conf.d",
+			"capBnd":              capBnd,
+			"capLast":             capLast,
+			"cgroups":             cgroups,
+			"appArmor":            "docker-default",
+		},
+	}
+}
+
+// cloneDoc copies doc and its docker member, so a row's edit stays its own.
+func cloneDoc(doc map[string]any) map[string]any {
+	c := maps.Clone(doc)
+	if d, ok := doc["docker"].(map[string]any); ok {
+		c["docker"] = maps.Clone(d)
+	}
+	return c
+}
+
+// checkShadowHostFields checks in's host fields against doc's.
+func checkShadowHostFields(t *testing.T, in shadowInput, doc map[string]any) {
+	t.Helper()
+	if in.IncludeDir != doc["includeDir"] || in.Nginx != doc["nginx"] || in.Name != doc["name"] ||
+		in.SizeBytes != doc["sizeBytes"] {
+		t.Errorf("the host fields decode as %+v, want %v", in, doc)
+	}
 }
 
 // nginx-docker-runtime TC-ERR40: A container.includeDir reached through /proc is refused before

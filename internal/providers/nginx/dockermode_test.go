@@ -495,6 +495,17 @@ func TestHostInputKeySetsUnchanged(t *testing.T) {
 	// no file of the package may give it a JSON encoding of its own.
 	t.Run("shadow.json", func(t *testing.T) {
 		got := shadowInputTags(t)
+		// D-13 (WI 5.2) adds the docker shadow's member, and only it: a
+		// pointer tagged docker,omitempty, which a host shadowInput (Docker
+		// nil) never marshals, so host-mode shadow.json keeps exactly the
+		// base's four keys (TC-12's Expected).
+		if tag, ok := got["Docker"]; ok {
+			if typ := shadowInputFieldType(t, "Docker"); tag != "docker,omitempty" || typ != "*dockerShadowInput" {
+				t.Errorf("shadowInput's Docker is %s tagged %q, want *dockerShadowInput tagged docker,omitempty: "+
+					"host-mode shadow.json must not gain a member", typ, tag)
+			}
+			delete(got, "Docker")
+		}
 		if !maps.Equal(got, baseShadowTags) {
 			t.Errorf("shadowInput fields and json tags %v, want exactly the base's %v", got, baseShadowTags)
 		}
@@ -1057,4 +1068,37 @@ func TestDockerActionsNeverCallHost(t *testing.T) {
 	for _, e := range sig.line.of("signal", "") {
 		t.Errorf("a signal call: %+v; no docker action here identifies a master", e)
 	}
+}
+
+// shadowInputFieldType is the type of shadowInput's field name, as written
+// in shadow_linux.go.
+func shadowInputFieldType(t *testing.T, name string) string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "shadow_linux.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typ := ""
+	ast.Inspect(f, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != "shadowInput" {
+			return true
+		}
+		for _, fld := range ts.Type.(*ast.StructType).Fields.List {
+			for _, n := range fld.Names {
+				if n.Name != name {
+					continue
+				}
+				if star, ok := fld.Type.(*ast.StarExpr); ok {
+					if id, ok := star.X.(*ast.Ident); ok {
+						typ = "*" + id.Name
+					}
+				} else if id, ok := fld.Type.(*ast.Ident); ok {
+					typ = id.Name
+				}
+			}
+		}
+		return false
+	})
+	return typ
 }

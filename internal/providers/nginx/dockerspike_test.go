@@ -4,11 +4,9 @@
 // Stub-style: SKIP-only (nginx-docker-runtime)
 //
 // planning/nginx-docker-runtime/test-cases.md TC-S1 to TC-S11, TC-S13 and
-// TC-124 (WI 1.4), and the stubs of TC-118 (WI 5.1), TC-119 (WI 2.3) and
-// TC-125 (WI 5.2). WI 1.4 removed its skips; the other owners write their
-// tests from the stubs' body comments and delete their t.Skip lines. An
-// un-skipped passing test is the GREEN signal (test-strategy.md, RED Stub
-// Style).
+// TC-124 (WI 1.4), TC-118 (WI 5.1), TC-119 (WI 2.3) and TC-125 (WI 5.2).
+// Every owner has removed its skip. An un-skipped passing test is the GREEN
+// signal (test-strategy.md, RED Stub Style).
 //
 // The spike's T0 half: everything here reads committed files, so it runs on
 // every platform without root or an Engine. The verdicts are recomputed
@@ -34,6 +32,7 @@ import (
 	"go/printer"
 	"go/scanner"
 	"go/token"
+	"maps"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -2462,67 +2461,631 @@ func TestSpikeProbeKillMatchesShipped(t *testing.T) {
 // Owner WI 5.2. Type: unit. Requirements: CON-6, NFR-4, A-2, A-5, A-44, A-45, A-46, A-47 (D-13; the pattern of TC-118;
 // Replanning (spike, WI 1.4)).
 func TestSpikeProbeConfineMatchesShipped(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-125 (WI 5.2)")
+	read := func(p string) []byte {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	probePath := filepath.Join(spikeDir(t), "probe", "main.go")
+	probeSrc := read(probePath)
+	shippedSrc := map[string][]byte{
+		"dockershadow_linux.go":  read("dockershadow_linux.go"),
+		"shadowseccomp_linux.go": read("shadowseccomp_linux.go"),
+	}
+	problems := func(probe []byte, shipped map[string][]byte) []string {
+		ps, err := parseConfineSrc(map[string][]byte{"probe/main.go": probe})
+		if err != nil {
+			return []string{err.Error()}
+		}
+		ss, err := parseConfineSrc(shipped)
+		if err != nil {
+			return []string{err.Error()}
+		}
+		var p []string
+		for _, q := range confineExpectedProblems(ss, false) {
+			p = append(p, "shipped: "+q)
+		}
+		for _, q := range confineExpectedProblems(ps, true) {
+			p = append(p, "probe/main.go: "+q)
+		}
+		return append(p, confineParityProblems(ps, ss)...)
+	}
 
-	// Setup:
-	//   - The files, parsed with `go/parser` (portable).
-	//   - The functions compared, by name in both: `containerCgroups`, `setExecAppArmor`, `setupProc`,
-	//     `enterCgroups`, `dropSetupProc`, `narrowCredentials`, `shadowFilter`, `installShadowFilter`,
-	//     and the `ForkExec` call of `runNginxChild` (in the probe, the default function that forks
-	//     the stand-in and nginx).
-	//   - Excluded from the parity (Replanning (spike, WI 1.4)): the probe's negative-control fork,
-	//     the function selected only under `--neg-pdeathsig` (TC-S11), which exists to carry the
-	//     falsified attribute; and the shipped child's `SIGTERM` guard (A-50, TC-136), since the
-	//     probe has no helper whose death it must outlive.
-	//   - The expected sequences are typed from the architecture's Data Flow 6 step 4 and A-47.
-	// Steps:
-	//   1. For each function except `shadowFilter`, list in source order every call to `unix.*`,
-	//     `syscall.*` and `os.*`. Record each flag argument as the set of its `|`-joined identifiers,
-	//     and each literal argument as written. Record the `ProcAttr` and `SysProcAttr` composite
-	//     literal of the `ForkExec` call as its set of fields and values.
-	//   2. For `shadowFilter`, list its rules as ordered `(syscall identifier, action, errno)` triples,
-	//     its architecture constants, and the clone flag mask literal.
-	//   3. Compare the probe's lists with the shipped ones, and both with the expected sequences.
-	//   4. Repeat on planted copies in `t.TempDir()`.
-	// Expected:
-	//   - The lists are equal pairwise, and they are:
-	//     - `setExecAppArmor`: a write of `exec <profile>` to `/proc/thread-self/attr/apparmor/exec`,
-	//       falling back to `/proc/thread-self/attr/exec` on `ENOENT` of the file;
-	//     - `setupProc`: a `statfs` of `/proc` (`PROC_SUPER_MAGIC` required) and its `st_dev`, then a
-	//       `proc` mount on `/proc` with `MS_NOSUID|MS_NODEV|MS_NOEXEC`;
-	//     - `enterCgroups`: per directory fd, `openat(fd, "cgroup.procs", O_WRONLY|O_CLOEXEC)`, a write
-	//       of `getpid()`, closes, then a read of `/proc/self/cgroup`;
-	//     - `dropSetupProc`: `umount2("/proc", MNT_DETACH)`, then a `stat` of `/proc` compared with the
-	//       recorded `st_dev`;
-	//     - `narrowCredentials`: `PR_SET_NO_NEW_PRIVS`, `PR_CAP_AMBIENT` with
-	//       `PR_CAP_AMBIENT_CLEAR_ALL`, a loop from 0 to `capLast` calling `PR_CAPBSET_DROP` for each
-	//       capability not in `capBnd`, then `Capset` (version 3) with effective and permitted `capBnd`
-	//       and inheritable 0;
-	//     - `installShadowFilter`: `seccomp(SECCOMP_SET_MODE_FILTER, 0, …)`, with flags `0` (no
-	//       `SECCOMP_FILTER_FLAG_TSYNC`);
-	//     - `shadowFilter`: the A-47 rules in order, `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64`, the
-	//       x32 bit `0x40000000`, and the mask `0x7E020000`;
-	//     - the `ForkExec` literal: `Dir: "/"`, `Env: nginxEnv()`, `Files` of exactly fds 0, 1 and 2,
-	//       and no `Sys` field (so no `Pdeathsig`, `UseCgroupFD`, `Cloneflags` or `Unshareflags`).
-	//       WI 1.4 falsified the fork's `Pdeathsig` (A-2): Go's child checks `getppid()` before its
-	//       exec, and a child born in the container's PID namespace reads 0 and kills itself.
-	//   - No D-12 function remains: neither file has `minimalProc` or `shadowCapAllow`.
-	//   - Outside the excluded negative-control function, neither file has a `Pdeathsig` on any
-	//     `ForkExec` call (the helper's `exec.Cmd` for the shadow child is TC-131's).
-	//   - **Negative control.** Each planted copy is reported, naming the function and the call:
-	//     - `narrowCredentials` without `PR_SET_NO_NEW_PRIVS`;
-	//     - `narrowCredentials` with a fixed allowlist `&` in the drop condition (D-12's);
-	//     - `installShadowFilter` with `SECCOMP_FILTER_FLAG_TSYNC`;
-	//     - `shadowFilter` without the `keyctl` rule, and separately with `clone3` given `EPERM`;
-	//     - `dropSetupProc` with unmount flags `0` instead of `MNT_DETACH`;
-	//     - `enterCgroups` opening `cgroup.procs` by an absolute path instead of `openat` on the
-	//       directory fd;
-	//     - the `ForkExec` literal with `Files` of 0 to 3, and separately with `UseCgroupFD: true`;
-	//     - the shipped `runNginxChild`'s `ForkExec` literal with
-	//       `Sys: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}` added, and separately the probe's
-	//       default fork with it: each reported, naming `Sys` and `Pdeathsig`;
-	//     - the probe with its negative-control function renamed so that it is the default fork:
-	//       reported as a parity difference (`Sys` present).
-	//   - The probe's doc comment says the sequences must stay identical to `dockershadow_linux.go` and
-	//     `shadowseccomp_linux.go`.
+	// Steps 1 to 3: the shipped files and the probe, each against the
+	// expected sequences, and against each other.
+	for _, p := range problems(probeSrc, shippedSrc) {
+		t.Error(p)
+	}
+	for name, src := range map[string][]byte{"probe/main.go": probeSrc, "dockershadow_linux.go": shippedSrc["dockershadow_linux.go"],
+		"shadowseccomp_linux.go": shippedSrc["shadowseccomp_linux.go"]} {
+		for _, d12 := range []string{"minimalProc", "shadowCapAllow"} {
+			if bytes.Contains(src, []byte(d12)) {
+				t.Errorf("%s has %s: no D-12 function remains under D-13", name, d12)
+			}
+		}
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", probeSrc, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := strings.Join(strings.Fields(f.Doc.Text()), " ")
+	for _, w := range []string{"must stay identical", "dockershadow_linux.go", "shadowseccomp_linux.go"} {
+		if !strings.Contains(doc, w) {
+			t.Errorf("the probe's doc comment does not say its D-13 sequences must stay identical to "+
+				"dockershadow_linux.go and shadowseccomp_linux.go (no %q):\n%s", w, doc)
+		}
+	}
+
+	// Step 4: planted copies, in t.TempDir(). Each is reported, naming the
+	// function and the call.
+	const (
+		ds   = "dockershadow_linux.go"
+		sc   = "shadowseccomp_linux.go"
+		prb  = "probe/main.go"
+		fork = "\t\tFiles: []uintptr{0, 1, 2},\n\t}"
+	)
+	plants := []struct {
+		name, file, old, new string
+		want                 []string
+	}{
+		{"narrowCredentials without PR_SET_NO_NEW_PRIVS", ds,
+			"\tif err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {\n\t\treturn fmt.Errorf(\"no_new_privs: %w\", err)\n\t}\n",
+			"", []string{"narrowCredentials", "PR_SET_NO_NEW_PRIVS"}},
+		{"narrowCredentials with D-12's fixed allowlist", ds,
+			"if capBnd&(1<<uint(c)) != 0 {", "if capBnd&shadowCapAllow&(1<<uint(c)) != 0 {",
+			[]string{"narrowCredentials", "shadowCapAllow"}},
+		{"installShadowFilter with TSYNC", sc,
+			"unix.SECCOMP_SET_MODE_FILTER, 0,", "unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_TSYNC,",
+			[]string{"installShadowFilter", "SECCOMP_FILTER_FLAG_TSYNC"}},
+		{"shadowFilter without the keyctl rule", sc, "unix.SYS_KEYCTL, ", "", []string{"shadowFilter", "SYS_KEYCTL"}},
+		{"shadowFilter with clone3 given EPERM", sc,
+			"bpfJump(jeq, unix.SYS_CLONE3, 0, 1), bpfStmt(ret, enosy)", "bpfJump(jeq, unix.SYS_CLONE3, 0, 1), bpfStmt(ret, eperm)",
+			[]string{"shadowFilter", "SYS_CLONE3"}},
+		{"dropSetupProc unmounting with flags 0", ds,
+			`unix.Unmount("/proc", unix.MNT_DETACH)`, `unix.Unmount("/proc", 0)`, []string{"dropSetupProc", "Unmount"}},
+		{"enterCgroups opening cgroup.procs by an absolute path", ds,
+			`unix.Openat(fd, "cgroup.procs", unix.O_WRONLY|unix.O_CLOEXEC, 0)`,
+			`unix.Open("/sys/fs/cgroup/cgroup.procs", unix.O_WRONLY|unix.O_CLOEXEC, 0)`, []string{"enterCgroups", "Openat"}},
+		{"the ForkExec literal with Files 0 to 3", ds, "Files: []uintptr{0, 1, 2},", "Files: []uintptr{0, 1, 2, 3},",
+			[]string{"runNginxChild", "Files"}},
+		{"the ForkExec literal with UseCgroupFD", ds, fork,
+			"\t\tFiles: []uintptr{0, 1, 2},\n\t\tSys:   &syscall.SysProcAttr{UseCgroupFD: true},\n\t}",
+			[]string{"runNginxChild", "Sys", "UseCgroupFD"}},
+		{"the shipped ForkExec literal with Pdeathsig", ds, fork,
+			"\t\tFiles: []uintptr{0, 1, 2},\n\t\tSys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},\n\t}",
+			[]string{"runNginxChild", "Sys", "Pdeathsig"}},
+		{"the probe's default fork with Pdeathsig", prb, "\t\tFiles: []uintptr{0, 1, 2},\n\t})\n}\n\n// forkNegPdeathsig",
+			"\t\tFiles: []uintptr{0, 1, 2},\n\t\tSys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},\n\t})\n}\n\n// forkNegPdeathsig",
+			[]string{"runNginxChild", "Sys", "Pdeathsig"}},
+	}
+	for _, pl := range plants {
+		t.Run("planted "+pl.name, func(t *testing.T) {
+			probe, shipped := probeSrc, maps.Clone(shippedSrc)
+			src := probe
+			if pl.file != prb {
+				src = shipped[pl.file]
+			}
+			if c := bytes.Count(src, []byte(pl.old)); c != 1 {
+				t.Fatalf("%s holds %q %d times, want once: the plant would not apply", pl.file, pl.old, c)
+			}
+			planted := plantFile(t, pl.file, bytes.Replace(src, []byte(pl.old), []byte(pl.new), 1))
+			if pl.file == prb {
+				probe = planted
+			} else {
+				shipped[pl.file] = planted
+			}
+			got := strings.Join(problems(probe, shipped), "\n")
+			if got == "" {
+				t.Fatalf("the planted copy is not reported")
+			}
+			for _, w := range pl.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("the problems do not name %q:\n%s", w, got)
+				}
+			}
+		})
+	}
+	t.Run("planted probe whose negative-control fork is renamed to the default fork", func(t *testing.T) {
+		swapped := bytes.Replace(probeSrc, []byte("func runNginxChild("), []byte("func forkFormerDefault("), 1)
+		swapped = bytes.Replace(swapped, []byte("func forkNegPdeathsig("), []byte("func runNginxChild("), 1)
+		if bytes.Equal(swapped, probeSrc) || bytes.Count(swapped, []byte("func runNginxChild(")) != 1 {
+			t.Fatal("the rename did not apply")
+		}
+		got := strings.Join(problems(plantFile(t, prb, swapped), shippedSrc), "\n")
+		for _, w := range []string{"runNginxChild", "Sys", "Pdeathsig"} {
+			if !strings.Contains(got, w) {
+				t.Errorf("the problems do not name %q: the exclusion of the negative control hides the falsified "+
+					"attribute:\n%s", w, got)
+			}
+		}
+	})
+}
+
+// plantFile writes src under t.TempDir() and reads it back: the planted
+// copy is a file of its own, as TC-125 step 4 asks.
+func plantFile(t *testing.T, name string, src []byte) []byte {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), filepath.Base(name))
+	if err := os.WriteFile(p, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// confineFuncs are the functions whose unix.*, syscall.* and os.* calls the
+// probe and the shipped child must make alike (TC-125 step 1). shadowFilter
+// is compared by its rules (step 2), and runNginxChild by its ForkExec
+// attributes.
+var confineFuncs = []string{"containerCgroups", "setExecAppArmor", "setupProc", "enterCgroups", "dropSetupProc",
+	"narrowCredentials", "installShadowFilter"}
+
+// confineWant is each function's call sequence, typed from Data Flow 6
+// steps 2.2 and 4 and A-47. Flag arguments are their identifiers, sorted
+// and |-joined; the unix. and syscall. prefixes are dropped inside the
+// arguments.
+var confineWant = map[string][]string{
+	"containerCgroups": {`os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))`,
+		`os.OpenFile(dir, O_CLOEXEC|O_DIRECTORY|O_RDONLY, 0)`},
+	"setExecAppArmor": {`unix.Open("/proc/thread-self/attr/apparmor/exec", O_CLOEXEC|O_WRONLY, 0)`,
+		`unix.Open("/proc/thread-self/attr/exec", O_CLOEXEC|O_WRONLY, 0)`, `unix.Write(fd, data)`, `unix.Close(fd)`},
+	"setupProc": {`unix.Statfs("/proc", &sfs)`, `unix.Stat("/proc", &st)`,
+		`unix.Mount("proc", "/proc", "proc", MS_NODEV|MS_NOEXEC|MS_NOSUID, "")`},
+	"enterCgroups": {`unix.Openat(fd, "cgroup.procs", O_CLOEXEC|O_WRONLY, 0)`,
+		`unix.Write(p, []byte(strconv.Itoa(Getpid())))`, `unix.Getpid()`, `unix.Close(p)`, `unix.Close(fd)`,
+		`os.ReadFile("/proc/self/cgroup")`},
+	"dropSetupProc": {`unix.Unmount("/proc", MNT_DETACH)`, `unix.Stat("/proc", &st)`},
+	"narrowCredentials": {`unix.Prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`,
+		`unix.Prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)`, `unix.Prctl(PR_CAPBSET_DROP, uintptr(c), 0, 0, 0)`,
+		`unix.Capset(&hdr, &data[0])`},
+	"installShadowFilter": {`unix.Syscall(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, 0, uintptr(unsafe.Pointer(&fprog)))`},
+}
+
+// confineFilterWant is shadowFilter's rules in order (A-47): the
+// architecture check, the x32 check (amd64), the denials, and the default.
+var confineFilterWant = []string{
+	"arch AUDIT_ARCH_X86_64|AUDIT_ARCH_AARCH64, else KILL_PROCESS",
+	"nr >= 0x40000000: KILL_PROCESS",
+	"SYS_KEYCTL: ERRNO(EPERM)", "SYS_ADD_KEY: ERRNO(EPERM)", "SYS_REQUEST_KEY: ERRNO(EPERM)",
+	"SYS_USERFAULTFD: ERRNO(EPERM)", "SYS_PERF_EVENT_OPEN: ERRNO(EPERM)", "SYS_BPF: ERRNO(EPERM)",
+	"SYS_IO_URING_SETUP: ERRNO(EPERM)", "SYS_IO_URING_ENTER: ERRNO(EPERM)", "SYS_IO_URING_REGISTER: ERRNO(EPERM)",
+	"SYS_CLONE3: ERRNO(ENOSYS)",
+	"SYS_CLONE if args[0]&0x7E020000: ERRNO(EPERM)",
+	"SYS_UNSHARE if args[0]&0x7E020000: ERRNO(EPERM)",
+	"SYS_PERSONALITY unless args[0] in 0x0,0x8,0x20000,0x20008,0xffffffff: ERRNO(EPERM)",
+	"default: ALLOW",
+}
+
+// confineForkWant is runNginxChild's ForkExec attributes, field by field:
+// no Sys (A-2; Replanning (spike, WI 1.4)).
+var confineForkWant = map[string]string{"Dir": `"/"`, "Env": "nginxEnv()", "Files": "[]uintptr{0, 1, 2}"}
+
+// confineSrc is a parsed set of files: the probe, or the two shipped files.
+type confineSrc struct {
+	fset   *token.FileSet
+	funcs  map[string]*ast.FuncDecl
+	consts map[string]string // file-level constants, rendered
+}
+
+func parseConfineSrc(srcs map[string][]byte) (*confineSrc, error) {
+	s := &confineSrc{fset: token.NewFileSet(), funcs: map[string]*ast.FuncDecl{}, consts: map[string]string{}}
+	for name, src := range srcs {
+		f, err := parser.ParseFile(s.fset, name, src, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil {
+					s.funcs[d.Name.Name] = d
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.CONST {
+					continue
+				}
+				for _, sp := range d.Specs {
+					vs := sp.(*ast.ValueSpec)
+					for i, n := range vs.Names {
+						if i < len(vs.Values) {
+							s.consts[n.Name] = s.render(vs.Values[i])
+						}
+					}
+				}
+			}
+		}
+	}
+	return s, nil
+}
+
+// render prints n with the unix. and syscall. prefixes dropped.
+func (s *confineSrc) render(n ast.Node) string {
+	var buf bytes.Buffer
+	if err := printer.Fprint(&buf, s.fset, n); err != nil {
+		return err.Error()
+	}
+	return strings.NewReplacer("unix.", "", "syscall.", "").Replace(buf.String())
+}
+
+// arg renders a call argument: a |-joined flag expression as its sorted
+// identifiers, anything else as written.
+func (s *confineSrc) arg(e ast.Expr) string {
+	if b, ok := e.(*ast.BinaryExpr); ok && b.Op == token.OR {
+		var ids []string
+		var walk func(ast.Expr)
+		walk = func(e ast.Expr) {
+			if b, ok := e.(*ast.BinaryExpr); ok && b.Op == token.OR {
+				walk(b.X)
+				walk(b.Y)
+				return
+			}
+			ids = append(ids, s.render(e))
+		}
+		walk(b)
+		slices.Sort(ids)
+		return strings.Join(ids, "|")
+	}
+	return s.render(e)
+}
+
+// calls lists fn's unix.*, syscall.* and os.* calls in source order.
+func (s *confineSrc) calls(fn *ast.FuncDecl) []string {
+	var out []string
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := c.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		x, ok := sel.X.(*ast.Ident)
+		if !ok || (x.Name != "unix" && x.Name != "syscall" && x.Name != "os") {
+			return true
+		}
+		args := make([]string, len(c.Args))
+		for i, a := range c.Args {
+			args[i] = s.arg(a)
+		}
+		out = append(out, x.Name+"."+sel.Sel.Name+"("+strings.Join(args, ", ")+")")
+		return true
+	})
+	return out
+}
+
+// forkAttr is the ProcAttr literal of fn's ForkExec call: written in the
+// call, or returned by the function the call passes.
+func (s *confineSrc) forkAttr(fn string) (*ast.CompositeLit, error) {
+	fd := s.funcs[fn]
+	if fd == nil {
+		return nil, fmt.Errorf("no %s", fn)
+	}
+	calls := spikeCalls(fd, "ForkExec")
+	if len(calls) != 1 || len(calls[0].Args) != 3 {
+		return nil, fmt.Errorf("%s has %d ForkExec calls, want one with three arguments", fn, len(calls))
+	}
+	lit := func(e ast.Expr) *ast.CompositeLit {
+		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			if cl, ok := u.X.(*ast.CompositeLit); ok {
+				return cl
+			}
+		}
+		return nil
+	}
+	if cl := lit(calls[0].Args[2]); cl != nil {
+		return cl, nil
+	}
+	if c, ok := calls[0].Args[2].(*ast.CallExpr); ok {
+		if id, ok := c.Fun.(*ast.Ident); ok && s.funcs[id.Name] != nil {
+			var found *ast.CompositeLit
+			ast.Inspect(s.funcs[id.Name].Body, func(n ast.Node) bool {
+				if r, ok := n.(*ast.ReturnStmt); ok && len(r.Results) == 1 {
+					found = lit(r.Results[0])
+				}
+				return found == nil
+			})
+			if found != nil {
+				return found, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("%s's ForkExec attributes are %s, not a ProcAttr literal or a function returning one", fn,
+		s.render(calls[0].Args[2]))
+}
+
+// forkProblems compares fn's ForkExec attributes with confineForkWant.
+func (s *confineSrc) forkProblems(fn string) []string {
+	cl, err := s.forkAttr(fn)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	got := map[string]string{}
+	for _, e := range cl.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			got[s.render(kv.Key)] = s.render(kv.Value)
+		}
+	}
+	var p []string
+	if sys, ok := got["Sys"]; ok {
+		p = append(p, fmt.Sprintf("%s's ForkExec sets Sys %s: the fork must have no Sys, so no Pdeathsig, "+
+			"UseCgroupFD, Cloneflags or Unshareflags (A-2, Replanning (spike, WI 1.4))", fn, sys))
+		delete(got, "Sys")
+	}
+	for k, v := range confineForkWant {
+		if got[k] != v {
+			p = append(p, fmt.Sprintf("%s's ForkExec attributes have %s %q, want %q", fn, k, got[k], v))
+		}
+	}
+	for k := range got {
+		if _, ok := confineForkWant[k]; !ok {
+			p = append(p, fmt.Sprintf("%s's ForkExec attributes have the extra field %s", fn, k))
+		}
+	}
+	return p
+}
+
+// filterRules lists shadowFilter's rules (TC-125 step 2) by expanding its
+// instruction list from the source: the initial literal, each append, the
+// amd64 block, and each range over a []uint32 literal with its variable
+// substituted.
+func (s *confineSrc) filterRules() ([]string, error) {
+	fn := s.funcs["shadowFilter"]
+	if fn == nil {
+		return nil, fmt.Errorf("no shadowFilter")
+	}
+	type ins struct{ op, code, k, jt, jf string }
+	local := map[string]string{}
+	var arches []string
+	var prog []ins
+	add := func(e ast.Expr, sub map[string]string) {
+		c, ok := e.(*ast.CallExpr)
+		if !ok {
+			return
+		}
+		id, ok := c.Fun.(*ast.Ident)
+		if !ok {
+			return
+		}
+		a := make([]string, len(c.Args))
+		for i, x := range c.Args {
+			a[i] = s.render(x)
+			if v, ok := sub[a[i]]; ok {
+				a[i] = v
+			}
+		}
+		switch {
+		case id.Name == "bpfStmt" && len(a) == 2:
+			prog = append(prog, ins{op: "stmt", code: a[0], k: a[1]})
+		case id.Name == "bpfJump" && len(a) == 4:
+			prog = append(prog, ins{op: "jump", code: a[0], k: a[1], jt: a[2], jf: a[3]})
+		}
+	}
+	var walk func([]ast.Stmt, map[string]string)
+	walk = func(stmts []ast.Stmt, sub map[string]string) {
+		for _, st := range stmts {
+			switch st := st.(type) {
+			case *ast.DeclStmt:
+				if g, ok := st.Decl.(*ast.GenDecl); ok && g.Tok == token.CONST {
+					for _, sp := range g.Specs {
+						vs := sp.(*ast.ValueSpec)
+						for i, n := range vs.Names {
+							local[n.Name] = s.render(vs.Values[i])
+						}
+					}
+				}
+			case *ast.SwitchStmt:
+				ast.Inspect(st, func(n ast.Node) bool {
+					if as, ok := n.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && s.render(as.Lhs[0]) == "arch" {
+						arches = append(arches, s.render(as.Rhs[0]))
+					}
+					return true
+				})
+			case *ast.AssignStmt:
+				if len(st.Rhs) != 1 {
+					continue
+				}
+				switch r := st.Rhs[0].(type) {
+				case *ast.CompositeLit:
+					for _, e := range r.Elts {
+						add(e, sub)
+					}
+				case *ast.CallExpr:
+					if id, ok := r.Fun.(*ast.Ident); ok && id.Name == "append" {
+						for _, e := range r.Args[1:] {
+							add(e, sub)
+						}
+					}
+				}
+			case *ast.IfStmt:
+				walk(st.Body.List, sub)
+			case *ast.RangeStmt:
+				cl, ok := st.X.(*ast.CompositeLit)
+				if !ok || st.Value == nil {
+					continue
+				}
+				v := s.render(st.Value)
+				for _, e := range cl.Elts {
+					inner := maps.Clone(sub)
+					inner[v] = s.render(e)
+					walk(st.Body.List, inner)
+				}
+			}
+		}
+	}
+	walk(fn.Body.List, map[string]string{})
+
+	action := func(name string) string {
+		v := local[name]
+		switch {
+		case strings.Contains(v, "SECCOMP_RET_KILL_PROCESS"):
+			return "KILL_PROCESS"
+		case strings.Contains(v, "SECCOMP_RET_ALLOW"):
+			return "ALLOW"
+		case strings.Contains(v, "SECCOMP_RET_ERRNO"):
+			for _, e := range []string{"EPERM", "ENOSYS"} {
+				if strings.Contains(v, "("+e+")") {
+					return "ERRNO(" + e + ")"
+				}
+			}
+		}
+		return "unknown action " + name + " = " + v
+	}
+	isRet := func(i int) bool { return i < len(prog) && prog[i].op == "stmt" && prog[i].code == "ret" }
+	resolve := func(k string) string {
+		if v, ok := s.consts[k]; ok {
+			return v
+		}
+		return k
+	}
+	var rules []string
+	if len(prog) >= 3 && prog[0] == (ins{op: "stmt", code: "ld", k: "offArch"}) &&
+		prog[1] == (ins{op: "jump", code: "jeq", k: "arch", jt: "1", jf: "0"}) && isRet(2) {
+		rules = append(rules, "arch "+strings.Join(arches, "|")+", else "+action(prog[2].k))
+	}
+	for i := 0; i < len(prog); i++ {
+		in := prog[i]
+		if in.op == "jump" && in.code == "jge" && in.jt == "0" && in.jf == "1" && isRet(i+1) {
+			rules = append(rules, "nr >= "+resolve(in.k)+": "+action(prog[i+1].k))
+		}
+		if in.op != "jump" || in.code != "jeq" || !strings.HasPrefix(in.k, "SYS_") || i+1 >= len(prog) {
+			continue
+		}
+		switch next := prog[i+1]; {
+		case isRet(i + 1):
+			rules = append(rules, in.k+": "+action(next.k))
+		case next == ins{op: "stmt", code: "ld", k: "offArg0"} && i+3 < len(prog) && prog[i+2].code == "jset" && isRet(i+3):
+			rules = append(rules, in.k+" if args[0]&"+resolve(prog[i+2].k)+": "+action(prog[i+3].k))
+		case next == ins{op: "stmt", code: "ld", k: "offArg0"}:
+			var vals []string
+			j := i + 2
+			for ; j < len(prog) && prog[j].op == "jump" && prog[j].code == "jeq"; j++ {
+				vals = append(vals, prog[j].k)
+			}
+			if isRet(j) {
+				rules = append(rules, in.k+" unless args[0] in "+strings.Join(vals, ",")+": "+action(prog[j].k))
+			}
+		}
+	}
+	if len(prog) > 0 && isRet(len(prog)-1) {
+		rules = append(rules, "default: "+action(prog[len(prog)-1].k))
+	}
+	return rules, nil
+}
+
+// confineExpectedProblems compares one source set with the expected
+// sequences. probe excludes the probe's negative-control fork, which TC-S11
+// checks, from the Pdeathsig scan.
+func confineExpectedProblems(s *confineSrc, probe bool) []string {
+	var p []string
+	for _, name := range confineFuncs {
+		fn := s.funcs[name]
+		if fn == nil {
+			p = append(p, "no function "+name)
+			continue
+		}
+		for _, q := range joinSequenceProblems(confineWant[name], s.calls(fn)) {
+			p = append(p, name+": "+q)
+		}
+	}
+	if fn := s.funcs["setupProc"]; fn != nil && !strings.Contains(s.render(fn.Body), "PROC_SUPER_MAGIC") {
+		p = append(p, "setupProc: no PROC_SUPER_MAGIC check of /proc")
+	}
+	if fn := s.funcs["narrowCredentials"]; fn != nil {
+		var loop *ast.ForStmt
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if f, ok := n.(*ast.ForStmt); ok {
+				loop = f
+			}
+			return loop == nil
+		})
+		switch {
+		case loop == nil:
+			p = append(p, "narrowCredentials: no loop over the capabilities")
+		case s.render(loop.Init) != "c := 0" || s.render(loop.Cond) != "c <= capLast":
+			p = append(p, fmt.Sprintf("narrowCredentials: the loop runs %s; %s, want c := 0; c <= capLast",
+				s.render(loop.Init), s.render(loop.Cond)))
+		default:
+			cond := ""
+			if is, ok := loop.Body.List[0].(*ast.IfStmt); ok {
+				cond = s.render(is.Cond)
+			}
+			if cond != "capBnd&(1<<uint(c)) != 0" {
+				p = append(p, fmt.Sprintf("narrowCredentials: the PR_CAPBSET_DROP call keeps the capabilities %q, "+
+					"want exactly capBnd&(1<<uint(c)) != 0 (no fixed allowlist, D-13)", cond))
+			}
+		}
+		body := s.render(fn.Body)
+		if !strings.Contains(body, "LINUX_CAPABILITY_VERSION_3") || strings.Contains(body, "Inheritable") {
+			p = append(p, "narrowCredentials: Capset is not version 3 with inheritable 0")
+		}
+	}
+	rules, err := s.filterRules()
+	if err != nil {
+		p = append(p, err.Error())
+	} else {
+		for _, q := range joinSequenceProblems(confineFilterWant, rules) {
+			p = append(p, "shadowFilter: "+q)
+		}
+	}
+	if c := s.consts["cloneNSMask"]; c != "0x7E020000" {
+		p = append(p, fmt.Sprintf("shadowFilter: the clone mask is %q, want 0x7E020000", c))
+	}
+	if c := s.consts["x32Bit"]; c != "0x40000000" {
+		p = append(p, fmt.Sprintf("shadowFilter: the x32 bit is %q, want 0x40000000", c))
+	}
+	p = append(p, s.forkProblems("runNginxChild")...)
+	for name, fn := range s.funcs {
+		if probe && (strings.Contains(name, "Neg") || strings.Contains(name, "neg")) {
+			continue
+		}
+		if len(spikeCalls(fn, "ForkExec")) == 0 {
+			continue
+		}
+		if cl, err := s.forkAttr(name); err == nil && strings.Contains(s.render(cl), "Pdeathsig") {
+			p = append(p, fmt.Sprintf("%s's ForkExec has a Pdeathsig in its Sys: %s", name, s.render(cl)))
+		}
+	}
+	return p
+}
+
+// confineParityProblems compares the probe's sequences with the shipped
+// ones: the calls, the whole bodies, the filter's rules and the fork's
+// attributes.
+func confineParityProblems(probe, shipped *confineSrc) []string {
+	var p []string
+	for _, name := range confineFuncs {
+		pf, sf := probe.funcs[name], shipped.funcs[name]
+		if pf == nil || sf == nil {
+			continue // reported by confineExpectedProblems
+		}
+		for _, q := range joinSequenceProblems(shipped.calls(sf), probe.calls(pf)) {
+			p = append(p, fmt.Sprintf("probe/main.go differs from the shipped %s: %s", name, q))
+		}
+		if probe.render(pf.Body) != shipped.render(sf.Body) {
+			p = append(p, fmt.Sprintf("probe/main.go's %s is not identical to the shipped one", name))
+		}
+	}
+	pr, perr := probe.filterRules()
+	sr, serr := shipped.filterRules()
+	if perr == nil && serr == nil {
+		for _, q := range joinSequenceProblems(sr, pr) {
+			p = append(p, "probe/main.go differs from the shipped shadowFilter: "+q)
+		}
+	}
+	if probe.consts["cloneNSMask"] != shipped.consts["cloneNSMask"] || probe.consts["x32Bit"] != shipped.consts["x32Bit"] {
+		p = append(p, "probe/main.go's shadowFilter constants differ from the shipped ones")
+	}
+	pa, perr := probe.forkAttr("runNginxChild")
+	sa, serr := shipped.forkAttr("runNginxChild")
+	if perr == nil && serr == nil && probe.render(pa) != shipped.render(sa) {
+		p = append(p, fmt.Sprintf("probe/main.go's runNginxChild ForkExec attributes %s differ from the shipped %s "+
+			"(Sys present on one side: Pdeathsig?)", probe.render(pa), shipped.render(sa)))
+	}
+	return p
 }
