@@ -736,7 +736,12 @@ replaced while the operation waits for its state ends the operation
   on an invalid configuration leaves the container `failed`, or
   restarting under a restart policy, and the operation fails with the
   container's last log lines: up to 50 in the operation log, and the
-  latest that fit in the detail.
+  latest that fit in the detail. **Treat those lines as untrusted.** For
+  the official image they are nginx's access and error logs, which hold
+  request lines and headers that any internet client chose, and the
+  container may print secrets. The operation's description says so, and
+  control characters in them are shown as `\xNN` escapes. The same applies
+  to a failed stop or restart.
 - **Stop** stops the container. The stop grace, how long nginx has to exit
   before the Engine kills it, is the container's own `StopTimeout`
   (Docker's 10 s when unset), capped at three quarters of `stateTimeout`

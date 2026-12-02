@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -527,7 +528,7 @@ func (d *dockerEnv) logTail(ctx context.Context) string {
 	} else {
 		_, err = stdcopy.StdCopy(w, w, rc)
 	}
-	text := strings.TrimRight(string(validUTF8Prefix(w.buf)), "\n")
+	text := plainLogText(strings.TrimRight(string(validUTF8Prefix(w.buf)), "\n"))
 	switch {
 	case errors.Is(err, errTailCap):
 		t.logf("docker: logs %s (%s, tail %d): cut at %d bytes", t.ref(), shortID(ref), dockerTailLines,
@@ -539,6 +540,29 @@ func (d *dockerEnv) logTail(ctx context.Context) string {
 		t.logf("docker: logs %s (%s, tail %d): read %d bytes", t.ref(), shortID(ref), dockerTailLines, len(w.buf))
 	}
 	return text
+}
+
+// plainLogText makes the container's log text safe to show: the lines are
+// the container's own output, which for nginx's access and error logs holds
+// text an internet client chose (SEC-5), so control characters that would
+// move a terminal's cursor or retitle it, and the bidirectional overrides
+// that make text read differently from what it holds, are shown as \xNN or
+// \uNNNN escapes. Newline and tab pass through.
+func plainLogText(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case unicode.IsControl(r) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // errTailCap stops the copy of a log tail at dockerTailCap.
