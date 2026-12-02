@@ -81,6 +81,10 @@ type fakeEngine struct {
 	execHook    func(r *fakeExecRun) int
 	runningOnce bool // inspectRunningOnce: one more Running: true after EOF (A-34)
 	nginxBin    string
+	// inspectEdit, when set, edits every inspect answer after it is built
+	// (WI 5.3: State.Pid naming a real process, AppArmorProfile,
+	// ProcessLabel, a restart between the shadow sandwich's inspects).
+	inspectEdit func(m map[string]any)
 
 	openExecs atomic.Int64
 	openLogs  atomic.Int64
@@ -380,6 +384,20 @@ func (f *fakeEngine) setExecHook(h func(*fakeExecRun) int) {
 }
 func (f *fakeEngine) inspectRunningOnce()           { defer f.lock()(); f.runningOnce = true }
 func (f *fakeEngine) setNginx(containerPath string) { defer f.lock()(); f.nginx = containerPath }
+
+// setInspectEdit makes edit change every later inspect answer, on the
+// request's goroutine (nil stops it).
+func (f *fakeEngine) setInspectEdit(edit func(m map[string]any)) {
+	defer f.lock()()
+	f.inspectEdit = edit
+}
+
+// editInspectState applies edit to an inspect answer's State.
+func editInspectState(m map[string]any, edit func(st *container.State)) {
+	st := m["State"].(container.State)
+	edit(&st)
+	m["State"] = st
+}
 
 // useFakeNginx makes the exec hook run fakenginx (installed at bin, beside
 // its sidecar) for the container's nginx.
@@ -688,7 +706,11 @@ func (f *fakeEngine) inspect(w http.ResponseWriter, r *http.Request, call fakeEn
 		return
 	}
 	m := f.inspectBody(c)
+	edit := f.inspectEdit
 	f.mu.Unlock()
+	if edit != nil {
+		edit(m)
+	}
 	fakeJSON(w, http.StatusOK, m)
 }
 

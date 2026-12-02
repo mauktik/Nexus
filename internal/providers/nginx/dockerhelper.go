@@ -192,33 +192,17 @@ func (d *dockerEnv) pinPIDNamespace(ctx context.Context, r ProcReader, pid int) 
 	return ns, nil
 }
 
-// dockerUnsupported is the phase gate (FR-12): the shadow test (Phase 5)
-// is not shipped yet. Reload, the toggles and enabled-site writes are
-// (WI 4.2).
-func dockerUnsupported(feature string) string {
-	if feature == "shadow" {
-		return errDockerShadowUnsupported.Error() + "; nothing was changed"
-	}
-	return ""
-}
-
-// errDockerShadowUnsupported is the docker shadow tester's refusal until the
-// docker shadow test ships (FR-12).
-var errDockerShadowUnsupported = errors.New("the shadow test is not yet supported with runtime: docker")
+// dockerUnsupported is the phase gate (FR-12). Every docker feature has
+// shipped: reload, the toggles and enabled-site writes (WI 4.2), and the
+// shadow test, so whatIf and writes to disabled sites (WI 5.3).
+func dockerUnsupported(string) string { return "" }
 
 // newDockerShadowTester is the docker mode's shadow tester, which runAction
-// chooses for an env with a docker part (F4). Until the docker shadow test
-// ships it refuses every test; runWrite's phase gate refuses before it is
-// reached, so a refusal never follows a change.
-func newDockerShadowTester(string, helperInput, io.Writer, *dockerEnv) ShadowTester {
-	return unsupportedShadow{}
-}
-
-// unsupportedShadow is the docker mode's shadow test until it ships.
-type unsupportedShadow struct{}
-
-func (unsupportedShadow) Test(context.Context, string, string) (TestOutput, error) {
-	return TestOutput{}, errDockerShadowUnsupported
+// chooses for an env with a docker part (F4): dockerShadowFor, the docker
+// shadow on Linux and a refusal elsewhere. The host newShadowTester keeps
+// its signature.
+func newDockerShadowTester(dir string, in helperInput, out io.Writer, d *dockerEnv) ShadowTester {
+	return dockerShadowFor(dir, in, out, d)
 }
 
 // dockerGate refuses feature with dependency-unavailable while it is not

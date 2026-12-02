@@ -32,9 +32,11 @@ type Tester interface {
 
 // ShadowTester runs `nginx -t` as if candidatePath's bytes were in
 // includeDir under presentedName, without changing includeDir (ASM-10): in
-// a private mount namespace over a shadow copy of it (shadow_linux.go). As
-// with Tester, an invalid configuration is a TestOutput with Valid false
-// and the error is for a test that could not run.
+// a private mount namespace over a shadow copy of it (shadow_linux.go), or,
+// in docker mode, inside the container over a private copy of its include
+// directory (dockershadow_linux.go, D-13). As with Tester, an invalid
+// configuration is a TestOutput with Valid false and the error is for a
+// test that could not run.
 type ShadowTester interface {
 	Test(ctx context.Context, presentedName, candidatePath string) (TestOutput, error)
 }

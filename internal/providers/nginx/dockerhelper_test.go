@@ -8,9 +8,9 @@
 // policy and the phase gates, through runHelper with an env built by
 // newDockerEnv on the fake Engine of WI 2.1.
 //
-// Stub-style: SKIP-only (nginx-docker-runtime). TC-85 and TC-ERR37 (WI 5.3)
-// are still stubs: the owning developer writes each test from its body
-// comment once the symbols it names exist and deletes the t.Skip line.
+// TC-85 and TC-ERR37 (WI 5.3) check the docker shadow tester's selection
+// and its stopped-container refusal; the shadow rows of TC-60 were retired
+// by WI 5.3, which ships the docker shadow test.
 
 package nginx
 
@@ -27,6 +27,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -976,62 +977,19 @@ func TestDockerOneLaneAndAudit(t *testing.T) {
 // nginx-docker-runtime TC-60: Phase gates refuse unshipped docker features with nothing changed
 // Owner WI 3.2. Type: integration. Requirements: FR-12. The reload rows
 // (steps 1 to 3) were retired by WI 4.2, which ships reload, the toggles and
-// enabled-site writes in docker mode; the shadow rows stay until WI 5.3.
+// enabled-site writes in docker mode, and the shadow rows (step 4) by WI
+// 5.3, which ships the docker shadow test: no gate refuses any more. Step 5,
+// the idempotent control, stays.
 func TestDockerPhaseGates(t *testing.T) {
 	r := newHelperRig(t)
 	setIncludeDirUID(t, uint32(os.Getuid()))
 	setManagedUID(t, uint32(os.Getuid()))
-	writeTree(t, r.inc, map[string]string{"b.conf.disabled": validSite})
 	r.f.start()
 	before := treeHashes(t, r.inc)
-	const shadowGate = "the shadow test is not yet supported with runtime: docker; nothing was changed"
-	sum := func(file string) string {
-		b, err := os.ReadFile(filepath.Join(r.inc, file))
-		if err != nil {
-			t.Fatal(err)
+	for _, feature := range []string{"reload", "shadow"} {
+		if msg := dockerUnsupported(feature); msg != "" {
+			t.Errorf("the %s gate still refuses: %q", feature, msg)
 		}
-		s := sha256.Sum256(b)
-		return hex.EncodeToString(s[:])
-	}
-	update := func(n, file string) func(*helperInput) {
-		return func(in *helperInput) { in.Name, in.IfMatch = n, sum(file) }
-	}
-	enabled := true
-	for _, tc := range []struct {
-		step, action string
-		edit         func(*helperInput)
-		content      []byte
-		want         string
-	}{
-		{"4 add whatIf", actionAdd, func(in *helperInput) {
-			in.Name, in.Create, in.Enabled, in.WhatIf = "c", true, &enabled, true
-		}, []byte(validSite), shadowGate},
-		{"4 update disabled", actionUpdate, update("b", "b.conf.disabled"), []byte(validSite + "# b\n"), shadowGate},
-	} {
-		t.Run(tc.step, func(t *testing.T) {
-			execs := len(execCreates(t, r.f))
-			h := r.run(tc.action, tc.edit, tc.content)
-			if d := h.failed(t, problem.DependencyUnavailable); d != tc.want {
-				t.Errorf("detail %q; want %q", d, tc.want)
-			}
-			if after := treeHashes(t, r.inc); !maps.Equal(after, before) {
-				t.Errorf("includeDir changed: %v, was %v", after, before)
-			}
-			if n := len(execCreates(t, r.f)); n != execs {
-				t.Errorf("%d exec creates; want none", n-execs)
-			}
-			if m := lifecyclePosts(r.f); len(m) != 0 {
-				t.Errorf("mutating calls %q; want none", m)
-			}
-		})
-	}
-	// The gate of step 4 is runWrite's, before the backup; the tester
-	// runAction chooses for a docker env (F4) refuses with the same words.
-	h := r.run(actionTest, nil, nil)
-	st := newDockerShadowTester(t.TempDir(), r.input(actionTest), io.Discard, h.built.docker)
-	if _, err := st.Test(context.Background(), "a.conf", filepath.Join(r.inc, "a.conf")); err == nil ||
-		err.Error()+"; nothing was changed" != shadowGate {
-		t.Errorf("the docker shadow tester (%T) = %v; want the refusal %q", st, err, shadowGate)
 	}
 	t.Run("5 enable enabled", func(t *testing.T) {
 		h := r.run(actionEnable, func(in *helperInput) { in.Name = "a" }, nil)
@@ -1440,41 +1398,128 @@ func TestDockerStartShortTimeoutNotYetStable(t *testing.T) {
 // nginx-docker-runtime TC-85: Shadow-tester selection: docker on Linux, refusal elsewhere, the host
 // path unchanged
 // Owner WI 5.3. Type: unit. Requirements: FR-11, FR-12, NFR-1.
+//
+// Step 3's docker whatIf reaches the tester runAction chose: on Linux the
+// docker shadow, whose sandwich opens the namespaces of the PID the fake
+// Engine reports (a sleep child of the test) and starts the default
+// shadowExe, /proc/self/exe, which is the test binary's stand-in (TestMain):
+// its could-not-run "captured" is the docker child's status. Elsewhere the
+// refusal "shadow tests need Linux".
 func TestDockerShadowSelection(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-85 (WI 5.3)")
+	// Step 4.
+	var _ func(string, helperInput, io.Writer) ShadowTester = newShadowTester
 
-	// Setup: A docker env built by `newDockerEnv` on the fake socket, and a host env.
-	// Steps:
-	//   1. Call `newDockerShadowTester(dir, in, out, e.docker)` for the docker env.
-	//   2. Call `newShadowTester(dir, in, out)`, the base three-argument signature, for the host env.
-	//   3. Run a docker `whatIf` through `runAction`, and read which tester it used (the fake shadow
-	//     child's status, or the refusal text on non-Linux).
-	//   4. Check the signature at compile time: `var _ func(string, helperInput, io.Writer)
-	//     ShadowTester = newShadowTester`.
-	// Expected:
-	//   - On Linux, step 1 gives a `dockerShadow` and step 2 gives `shadowBin`.
-	//   - On other systems step 1 gives `noShadow`, and a docker `whatIf` fails with the existing
-	//     "shadow tests need Linux" refusal, nothing changed. Step 2 gives the host's existing
-	//     non-Linux tester.
-	//   - In step 3, `runAction` used `newDockerShadowTester` because `e.docker != nil` (F4). The host
-	//     line `e.shadow = newShadowTester(dir, in, stdout)` is unchanged at the base text (a `git
-	//     diff` of that line against the base shows only added lines around it).
-	//   - Step 4 compiles. `shadow_other_test.go` (including line 31) and `shadow_linux_test.go` are
-	//     unedited (TC-17) and pass.
+	r := newHelperRig(t)
+	setIncludeDirUID(t, uint32(os.Getuid()))
+	setManagedUID(t, uint32(os.Getuid()))
+	r.f.start()
+	sleep := exec.Command("sleep", "30")
+	if err := sleep.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = sleep.Process.Kill() // ended here
+		_ = sleep.Wait()
+	})
+	r.f.setInspectEdit(func(m map[string]any) {
+		editInspectState(m, func(st *container.State) { st.Pid = sleep.Process.Pid })
+		m["AppArmorProfile"], m["ProcessLabel"] = "", ""
+	})
+	in := r.input(actionAdd)
+	e, err := newDockerEnv(in, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.docker.close()
+	hostIn := in
+	hostIn.Runtime, hostIn.Container, hostIn.DockerSocket = "", nil, ""
+
+	// Steps 1 and 2.
+	docker := fmt.Sprintf("%T", newDockerShadowTester(t.TempDir(), in, io.Discard, e.docker))
+	host := fmt.Sprintf("%T", newShadowTester(t.TempDir(), hostIn, io.Discard))
+	wantDocker, wantHost := "nginx.noShadow", "nginx.noShadow"
+	if runtime.GOOS == "linux" {
+		wantDocker, wantHost = "nginx.dockerShadow", "nginx.shadowBin"
+	}
+	if docker != wantDocker || host != wantHost {
+		t.Errorf("newDockerShadowTester gave %s, newShadowTester %s; want %s and %s", docker, host, wantDocker, wantHost)
+	}
+
+	// Step 3.
+	before := treeHashes(t, r.inc)
+	enabled := true
+	h := r.run(actionAdd, func(in *helperInput) { in.Name, in.Create, in.Enabled, in.WhatIf = "c", true, &enabled, true },
+		[]byte(validSite))
+	want := "the shadow test could not run: captured; nothing was changed"
+	if runtime.GOOS != "linux" {
+		want = "shadow tests need Linux: they run nginx -t in a private mount namespace; nothing was changed"
+	}
+	if d := h.failed(t, problem.DependencyUnavailable); d != want {
+		t.Errorf("the docker whatIf: %q; want %q", d, want)
+	}
+	if after := treeHashes(t, r.inc); !maps.Equal(after, before) {
+		t.Errorf("includeDir changed: %v, was %v", after, before)
+	}
+
+	// The host line of runAction is the base's, unchanged.
+	const hostLine = "e.shadow = newShadowTester(dir, in, stdout)"
+	src, err := os.ReadFile("helper.go")
+	if err != nil {
+		t.Skipf("the package source is not beside the test binary: %v", err)
+	}
+	if !strings.Contains(string(src), "\t\t\t"+hostLine+"\n") {
+		t.Errorf("helper.go has no line %q", hostLine)
+	}
+	base, err := exec.Command("git", "show", "7484c04a14c857115a306e81d3ba3e1fd8ef489d:internal/providers/nginx/helper.go").Output()
+	if err != nil {
+		t.Logf("the base helper.go is unavailable (%v): the base comparison is not made", err)
+	} else if !strings.Contains(string(base), hostLine+"\n") {
+		t.Errorf("the base helper.go has no line %q", hostLine)
+	}
 }
 
 // nginx-docker-runtime TC-ERR37: With the container stopped, whatIf is nginx-not-running and
 // disabled-site writes refuse
 // Owner WI 5.3. Type: integration. Requirements: OQ-1, FR-11, A-20.
+//
+// "No shadow child is started": shadowTest logs its start before it calls
+// the tester, and the log has no such line.
 func TestDockerShadowRefusedWhileStopped(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-ERR37 (WI 5.3)")
+	r := newHelperRig(t)
+	setIncludeDirUID(t, uint32(os.Getuid()))
+	setManagedUID(t, uint32(os.Getuid()))
+	writeTree(t, r.inc, map[string]string{"b.conf.disabled": validSite})
+	r.f.start()
+	r.f.stopFake()
+	if st, _, _ := fakeState(r.f); st != "exited" {
+		t.Fatalf("the fake is %s; want exited", st)
+	}
+	before := treeHashes(t, r.inc)
+	enabled := true
+	sum := sha256.Sum256([]byte(validSite))
 
-	// Setup: The fake is exited 0, with a disabled site.
-	// Steps:
-	//   1. Run `docker:add` with `whatIf`.
-	//   2. Run `docker:update` on the disabled site.
-	// Expected:
-	//   - Step 1 is `nginx-not-running` with `state: stopped`.
-	//   - Step 2 is `dependency-unavailable` with the OQ-1 change text.
-	//   - Nothing is changed, and no shadow child is started.
+	h := r.run(actionAdd, func(in *helperInput) { in.Name, in.Create, in.Enabled, in.WhatIf = "c", true, &enabled, true },
+		[]byte(validSite))
+	h.failed(t, problem.NginxNotRunning)
+	if st := string(h.res.Error.Ext["state"]); st != `"stopped"` {
+		t.Errorf("whatIf: state %s; want stopped", st)
+	}
+	u := r.run(actionUpdate, func(in *helperInput) { in.Name, in.IfMatch = "b", hex.EncodeToString(sum[:]) },
+		[]byte(validSite+"# b\n"))
+	const oq1 = "nginx's container nginx is stopped: with runtime: docker a change is tested inside the running " +
+		"container, so it is not made while the container is stopped; start nginx first; nothing was changed"
+	if d := u.failed(t, problem.DependencyUnavailable); d != oq1 {
+		t.Errorf("update of the disabled site: %q; want %q", d, oq1)
+	}
+	for _, run := range []helperRun{h, u} {
+		if strings.Contains(run.log, "shadow test with the candidate") {
+			t.Errorf("a shadow test was started:\n%s", run.log)
+		}
+	}
+	if after := treeHashes(t, r.inc); !maps.Equal(after, before) {
+		t.Errorf("includeDir changed: %v, was %v", after, before)
+	}
+	if m := lifecyclePosts(r.f); len(m) != 0 {
+		t.Errorf("mutating calls %q; want none", m)
+	}
 }

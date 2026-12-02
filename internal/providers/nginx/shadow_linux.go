@@ -145,7 +145,7 @@ func (s shadowBin) Test(ctx context.Context, presentedName, candidatePath string
 			say(s.log, "nginx-op: shadow test: %v", err)
 		}
 	}()
-	if err := s.stage(presentedName, candidatePath); err != nil {
+	if err := s.stage(presentedName, candidatePath, nil); err != nil {
 		return TestOutput{}, err
 	}
 	// The shadow keeps the host's /run, so the pid directory a live test
@@ -154,8 +154,9 @@ func (s shadowBin) Test(ctx context.Context, presentedName, candidatePath string
 	return s.run(ctx)
 }
 
-// stage creates the empty mountpoint, the candidate's copy and shadow.json.
-func (s shadowBin) stage(presentedName, candidatePath string) error {
+// stage creates the empty mountpoint, the candidate's copy and shadow.json,
+// with docker as its docker member (nil in host mode).
+func (s shadowBin) stage(presentedName, candidatePath string, docker *dockerShadowInput) error {
 	if err := os.Mkdir(filepath.Join(s.dir, shadowDirName), 0o700); err != nil {
 		return fmt.Errorf("shadow test: %w", err)
 	}
@@ -163,7 +164,7 @@ func (s shadowBin) stage(presentedName, candidatePath string) error {
 		return err
 	}
 	return writeJSONAtomic(s.dir, shadowInputFile, shadowInput{IncludeDir: s.includeDir, Nginx: s.nginx,
-		Name: presentedName, SizeBytes: shadowSizeCap})
+		Name: presentedName, SizeBytes: shadowSizeCap, Docker: docker})
 }
 
 // copyCandidate copies the regular file src, opened without following a
@@ -229,13 +230,22 @@ func (s shadowBin) run(ctx context.Context) (TestOutput, error) {
 		return TestOutput{}, fmt.Errorf("the shadow test could not start: %v", err)
 	}
 	werr := cmd.Wait()
+	return shadowVerdict(ctx, bounded, cmd, werr, r, out, s.testTimeout)
+}
+
+// shadowVerdict is the shared tail of a shadow test, host or docker: once
+// the child was waited for (werr), it reads the child's status lines from r
+// and gives the verdict. A last line "exec", then the child's exit code, is
+// nginx's verdict; anything else is a test that could not run.
+func shadowVerdict(ctx, bounded context.Context, cmd *exec.Cmd, werr error, r io.Reader, out *capWriter,
+	testTimeout time.Duration) (TestOutput, error) {
 	status, rerr := io.ReadAll(io.LimitReader(r, shadowStatusCap))
 	kind, detail := lastStatus(status)
 	switch {
 	case ctx.Err() != nil:
 		return TestOutput{}, fmt.Errorf("the shadow test was stopped: %w", ctx.Err())
 	case bounded.Err() != nil:
-		return TestOutput{}, fmt.Errorf("the shadow nginx -t did not finish within %s", s.testTimeout)
+		return TestOutput{}, fmt.Errorf("the shadow nginx -t did not finish within %s", testTimeout)
 	case rerr != nil:
 		return TestOutput{}, fmt.Errorf("the shadow test's status cannot be read: %v", rerr)
 	case kind == shadowTooLarge:

@@ -6,10 +6,12 @@
 package nginx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -19,6 +21,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/mauktik/nexus/internal/svcctl"
 )
 
 // The docker shadow child (D-13, Data Flow 6 step 4). It joins the
@@ -46,7 +50,7 @@ type cgMount struct {
 
 // cgroupMounts reads the cgroup and cgroup2 mounts of /proc/self/mountinfo.
 func cgroupMounts() ([]cgMount, error) {
-	b, err := os.ReadFile("/proc/self/mountinfo")
+	b, err := readCgroupFile("/proc/self/mountinfo")
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +98,7 @@ func unescape(s string) string {
 // lines and the open directories in the same order. The caller closes the
 // files after the child starts.
 func containerCgroups(pid int) (lines []string, dirs []*os.File, err error) {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	b, err := readCgroupFile(fmt.Sprintf("/proc/%d/cgroup", pid))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -709,4 +713,250 @@ func dockerShadowCopy(dir string, in shadowInput) (ctrProcDev uint64, err error)
 		return 0, shadowFull(err, in)
 	}
 	return ctrProcDev, nil
+}
+
+// ---- The helper's side (Data Flow 6 steps 1 to 3) ----
+
+// readCgroupFile reads /proc/<pid>/cgroup and /proc/self/mountinfo for
+// containerCgroups. It is a test seam, set only from _test.go files, like
+// pidfdOpen.
+var readCgroupFile = os.ReadFile
+
+// dockerShadow is the docker mode's ShadowTester (D-13): the shadow child
+// joins the container t pins, instead of making a mount namespace of its
+// own. Its shadowBin fields are the host side: includeDir is the host's
+// include directory, and nginx is container.nginx, which the child runs
+// inside the container.
+type dockerShadow struct {
+	shadowBin
+	t                   *dockerTarget
+	containerIncludeDir string
+}
+
+// dockerShadowFor is newDockerShadowTester's tester on Linux.
+func dockerShadowFor(dir string, in helperInput, out io.Writer, d *dockerEnv) ShadowTester {
+	s := dockerShadow{shadowBin: shadowBin{exe: shadowExe, dir: dir, includeDir: in.Settings.IncludeDir,
+		testTimeout: in.Settings.TestTimeout, log: out}, t: d.target}
+	if in.Container != nil {
+		s.nginx, s.containerIncludeDir = in.Container.Nginx, in.Container.IncludeDir
+	}
+	return s
+}
+
+// Test runs `nginx -t` inside the container with candidatePath's bytes at
+// container.includeDir/presentedName, bounded by one testTimeout context
+// that covers the inspects and the child (Data Flow 6). Nothing in the host
+// includeDir, the host's mounts, or the container's own mount namespace or
+// root changes. An invalid configuration is a TestOutput with Valid false;
+// the error is for a test that could not run.
+func (s dockerShadow) Test(ctx context.Context, presentedName, candidatePath string) (TestOutput, error) {
+	if err := checkBaseName(presentedName); err != nil {
+		return TestOutput{}, fmt.Errorf("shadow test: %w", err)
+	}
+	if !filepath.IsAbs(s.nginx) {
+		return TestOutput{}, fmt.Errorf("refusing to run nginx %q: the path must be absolute", s.nginx)
+	}
+	if err := s.cleanup(); err != nil {
+		return TestOutput{}, fmt.Errorf("shadow test: a previous test's files remain: %v", err)
+	}
+	defer func() {
+		if err := s.cleanup(); err != nil && s.log != nil {
+			say(s.log, "nginx-op: shadow test: %v", err)
+		}
+	}()
+	bounded, cancel := context.WithTimeout(ctx, s.testTimeout)
+	defer cancel()
+	docker, files, err := s.prepare(bounded)
+	if err != nil {
+		return TestOutput{}, err
+	}
+	if err := s.stage(presentedName, candidatePath, &docker); err != nil {
+		closeFiles(files)
+		return TestOutput{}, err
+	}
+	return s.run(ctx, bounded, files)
+}
+
+// prepare is the inspect, open, inspect sandwich (Data Flow 6 step 2; ASM-4,
+// D-4) on the pinned container, within ctx. It returns shadow.json's docker
+// member and the files the child gets after the status pipe: the
+// container's mnt, net, uts, ipc and pid namespaces, then one cgroup
+// directory per cgroups line. On a refusal every file it opened is closed,
+// and nothing was started.
+func (s dockerShadow) prepare(ctx context.Context) (dockerShadowInput, []*os.File, error) {
+	name := s.t.ref()
+	first, err := s.t.Inspect(ctx)
+	if err != nil {
+		return dockerShadowInput{}, nil, fmt.Errorf("container %s could not be inspected for the shadow test: %v; "+
+			"nothing was tested", name, err)
+	}
+	st := dockerStatus(first)
+	switch {
+	case st.State != svcctl.Running || first.State == nil || first.State.Pid <= 0:
+		return dockerShadowInput{}, nil, fmt.Errorf("container %s is %s (docker: %s): the shadow test runs inside "+
+			"the running container; nothing was tested", name, st.State, st.Raw)
+	case first.ProcessLabel != "":
+		// A-49: the child cannot apply an SELinux label, and a test
+		// without it would run outside the container's confinement.
+		return dockerShadowInput{}, nil, fmt.Errorf("container %s runs with the SELinux label %s; the docker shadow "+
+			"test does not apply SELinux labels; nothing was tested", name, first.ProcessLabel)
+	}
+	pid, started := first.State.Pid, first.State.StartedAt
+	d := dockerShadowInput{ContainerIncludeDir: s.containerIncludeDir}
+	if p := first.AppArmorProfile; p != "unconfined" {
+		d.AppArmor = p
+	}
+	var files []*os.File
+	fail := func(err error) (dockerShadowInput, []*os.File, error) {
+		closeFiles(files)
+		return dockerShadowInput{}, nil, err
+	}
+	for _, ns := range []string{"mnt", "net", "uts", "ipc", "pid"} {
+		f, err := os.OpenFile(fmt.Sprintf("/proc/%d/ns/%s", pid, ns), os.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return fail(fmt.Errorf("the %s namespace of container %s's main process %d cannot be opened: %v; "+
+				"nothing was tested", ns, name, pid, err))
+		}
+		files = append(files, f)
+	}
+	if d.CapBnd, err = statusCapBnd(pid); err != nil {
+		return fail(fmt.Errorf("the capability bounding set of container %s's main process %d: %v; nothing was "+
+			"tested", name, pid, err))
+	}
+	if d.CapLast, err = capLastCap(); err != nil {
+		return fail(fmt.Errorf("the host's last capability: %v; nothing was tested", err))
+	}
+	lines, dirs, err := containerCgroups(pid)
+	files = append(files, dirs...)
+	if err != nil {
+		return fail(fmt.Errorf("the cgroup of container %s's main process %d: %v; nothing was tested", name, pid,
+			err))
+	}
+	d.Cgroups = lines
+	again, err := s.t.Inspect(ctx)
+	if err != nil {
+		return fail(fmt.Errorf("container %s could not be inspected again for the shadow test: %v; nothing was "+
+			"tested", name, err))
+	}
+	if dockerStatus(again).State != svcctl.Running || again.State == nil || again.State.Pid != pid ||
+		again.State.StartedAt != started {
+		return fail(fmt.Errorf("container %s restarted while the shadow test was being prepared; nothing was "+
+			"tested", name))
+	}
+	return d, files, nil
+}
+
+// statusCapBnd is the CapBnd of /proc/<pid>/status.
+func statusCapBnd(pid int) (uint64, error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, err
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "CapBnd:"); ok {
+			return strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+		}
+	}
+	return 0, errors.New("no CapBnd line")
+}
+
+// capLastCap is /proc/sys/kernel/cap_last_cap.
+func capLastCap() (int, error) {
+	b, err := os.ReadFile("/proc/sys/kernel/cap_last_cap")
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(b)))
+}
+
+// closeFiles closes the helper's copies of the child's descriptors. They
+// are read-only namespace and directory handles, so a close error loses
+// nothing.
+func closeFiles(files []*os.File) {
+	for _, f := range files {
+		_ = f.Close()
+	}
+}
+
+// command builds the docker shadow child's command without starting it:
+// nexusd nginx-op shadow-test --dir D, with Setpgid, Pdeathsig SIGTERM,
+// ExtraFiles extra ([status, mnt, net, uts, ipc, pid, cgroup dirs…]), Cancel
+// kill(-pid, SIGKILL) and WaitDelay (Data Flow 6 step 3). No Unshareflags:
+// the child joins the container's namespaces instead. The SIGTERM is what
+// the child's guard catches to kill and reap its nginx when the helper dies
+// (A-50); the child shares the helper's PID namespace, so Go's pre-exec
+// getppid() check passes (A-2).
+func (s dockerShadow) command(ctx context.Context, extra []*os.File) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, s.exe, HelperCommand, "shadow-test", "--dir", s.dir)
+	cmd.Env = nginxEnv()
+	cmd.Dir = "/"
+	cmd.ExtraFiles = extra
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = waitDelay
+	return cmd
+}
+
+// run starts the child with files after the status pipe, closes the
+// helper's copies of files right after the start, whatever it returned, and
+// reads the verdict once reapGroup has reaped the child.
+//
+// The child's death signal fires when the thread that forked it exits, not
+// the process (Go 1.26.11 src/syscall/exec_linux.go lines 92-95,
+// go.dev/issue/27505). So the thread is locked before the start and stays
+// locked, with no other goroutine on it, until reapGroup has returned: it
+// ends before the reap only with the whole helper, the case the death
+// signal is for (A-50).
+func (s dockerShadow) run(ctx, bounded context.Context, files []*os.File) (TestOutput, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		closeFiles(files)
+		return TestOutput{}, fmt.Errorf("shadow test: %w", err)
+	}
+	defer r.Close()
+	out := &capWriter{max: TestOutputCap, tee: s.log}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	cmd := s.command(bounded, append([]*os.File{w}, files...))
+	cmd.Stdout, cmd.Stderr = out, out
+	err = cmd.Start()
+	if cerr := w.Close(); err == nil && cerr != nil {
+		err = cerr
+	}
+	closeFiles(files)
+	if err != nil {
+		if cmd.Process != nil {
+			_ = reapGroup(cmd) // the pipe's close failed after the start: nothing may outlive the test
+		}
+		return TestOutput{}, fmt.Errorf("the shadow test could not start: %v", err)
+	}
+	werr := reapGroup(cmd)
+	return shadowVerdict(ctx, bounded, cmd, werr, r, out, s.testTimeout)
+}
+
+// reapGroup is the helper's wait for the docker shadow child (Data Flow 6
+// step 3, A-48). It blocks in waitid(P_PID, pid, WEXITED|WNOWAIT) until the
+// child exits, for any reason, without reaping it; sends SIGKILL to the
+// child's process group (-pid; ESRCH ignored); then returns cmd.Wait(). The
+// unreaped child pins its PID, so -pid names only its own group, which
+// still holds any nginx the child forked: a fork keeps the caller's process
+// group whatever its PID namespace. So cmd.Wait never waits out WaitDelay
+// for an orphaned nginx that holds the output pipes, and nothing the child
+// started outlives it while the helper lives. The host shadow does not call
+// it: its child execs nginx itself.
+func reapGroup(cmd *exec.Cmd) error {
+	pid := cmd.Process.Pid
+	var info unix.Siginfo
+	werr := ignoringEINTR(func() error {
+		return unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+	})
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		werr = errors.Join(werr, fmt.Errorf("killing the shadow test's process group %d: %w", pid, err))
+	}
+	if werr != nil {
+		// The child may still run: the group kill above ends it, and the
+		// Wait below reaps it.
+		return errors.Join(fmt.Errorf("waiting for the shadow test's child: %w", werr), cmd.Wait())
+	}
+	return cmd.Wait()
 }

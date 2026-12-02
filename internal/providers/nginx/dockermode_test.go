@@ -730,12 +730,14 @@ func TestDockerEnvHasNoHostComponents(t *testing.T) {
 				t.Errorf("docker env nginx is %T, the host's tester", e.nginx)
 			}
 			// runAction gives an env without a shadow tester the docker one, so
-			// both must be other than the host's (shadowBin on Linux).
+			// both must be other than the host's (shadowBin on Linux). Off
+			// Linux the host's is noShadow, the refusal, which TC-85 has the
+			// docker one be too: no shadowBin exists there.
 			for what, s := range map[string]ShadowTester{
 				"env shadow":                   e.shadow,
 				"newDockerShadowTester shadow": newDockerShadowTester(t.TempDir(), in, io.Discard, e.docker),
 			} {
-				if s != nil && sameImpl(s, hostShadow) {
+				if s != nil && sameImpl(s, hostShadow) && fmt.Sprintf("%T", hostShadow) != "nginx.noShadow" {
 					t.Errorf("docker %s is %T, the host's shadow tester", what, s)
 				}
 			}

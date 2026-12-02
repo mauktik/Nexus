@@ -203,7 +203,8 @@ var perInitCases = map[string]map[platform.InitSystem]string{
 // TC-78). run.sh runs them as root into nginx-root.log, and each must PASS
 // there: a missing case, a FAIL or a skip for root fails the check, so a
 // requireShadowRoot skip cannot turn a namespace test into a no-op. WI 5.3
-// adds the Phase 5 cases once they stop being stubs (TC-116).
+// added the Phase 5 cases (TC-116); TestNginxRootCasesComplete keeps the
+// list whole.
 var nginxRootCases = []string{
 	// WI 5.1: TC-73 to TC-77, TC-ERR32, TC-115 and TC-123.
 	"TestFakeContainerFidelity", "TestJoinContainerRepeated", "TestJoinedProcSelfIsENOENT",
@@ -212,6 +213,82 @@ var nginxRootCases = []string{
 	// The host shadow tests of shadow_linux_test.go.
 	"TestShadowMatchesLiveAndLeavesHostUnchanged", "TestShadowTreeConstruction", "TestShadowPropagationPrivate",
 	"TestShadowSizeCap", "TestShadowMakesMissingPidDir", "TestShadowChildNeedsOwnNamespace",
+	// WI 5.3: TC-79 to TC-83, TC-117, TC-120, TC-121, TC-130, TC-131,
+	// TC-133, TC-134, TC-ERR33 to TC-ERR36, TC-ERR38, TC-ERR40 and TC-ERR42.
+	"TestDockerShadowWhatIf", "TestDockerShadowDisabledWrite", "TestDockerShadowInvisible",
+	"TestDockerShadowCapabilities", "TestDockerShadowRepeated", "TestDockerShadowFdHygiene",
+	"TestFakeContainerConfinementControls", "TestDockerShadowConfinement", "TestDockerShadowBlockDeviceDenied",
+	"TestHostShadowSysProcAttrUnchanged", "TestDockerShadowChildKilledMidTest", "TestDockerShadowHelperKilled",
+	"TestDockerShadowIncludeDirMismatch", "TestDockerShadowTooLarge", "TestDockerShadowRestartSandwich",
+	"TestDockerShadowTimeout", "TestDockerShadowChildFailures", "TestDockerShadowIncludeDirThroughProc",
+	"TestDockerShadowContainerStoppedMidTest",
+}
+
+// nginxRootSources are the nginx package's files of T0-root cases, and
+// nginxRootCasesNotHere the listed cases the scan does not find: the host
+// shadow tests of shadow_linux_test.go, and TestJoinRealContainer, whose
+// gate is joinEnv's.
+var (
+	nginxRootSources = []string{"dockershadow_linux_test.go", "nsjoin_linux_test.go",
+		"fakecontainer_linux_test.go"}
+	nginxRootCasesNotHere = []string{"TestShadowMatchesLiveAndLeavesHostUnchanged", "TestShadowTreeConstruction",
+		"TestShadowPropagationPrivate", "TestShadowSizeCap", "TestShadowMakesMissingPidDir",
+		"TestShadowChildNeedsOwnNamespace", "TestJoinRealContainer"}
+)
+
+// rootCaseNames are the Test functions of src whose bodies call
+// requireShadowRoot.
+func rootCaseNames(src string) []string {
+	var out []string
+	for _, chunk := range strings.Split(src, "\nfunc ")[1:] {
+		name, _, ok := strings.Cut(chunk, "(t *testing.T) {")
+		if !ok || !strings.HasPrefix(name, "Test") || strings.ContainsAny(name, " \n") {
+			continue
+		}
+		body, _, _ := strings.Cut(chunk, "\n}\n")
+		if strings.Contains(body, "requireShadowRoot(t)") {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// nginx-docker-runtime TC-116: every case of nginxRootSources whose body
+// calls requireShadowRoot is in nginxRootCases, and every listed case is
+// one of them or of the host shadow tests.
+func TestNginxRootCasesComplete(t *testing.T) {
+	dir := filepath.Join("..", "..", "internal", "providers", "nginx")
+	var found []string
+	for _, f := range nginxRootSources {
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			t.Skipf("the nginx package source is not beside this test: %v", err)
+		}
+		found = append(found, rootCaseNames(string(b))...)
+	}
+	for _, name := range found {
+		if !slices.Contains(nginxRootCases, name) {
+			t.Errorf("%s calls requireShadowRoot but is not in nginxRootCases", name)
+		}
+	}
+	for _, name := range nginxRootCases {
+		if !slices.Contains(found, name) && !slices.Contains(nginxRootCasesNotHere, name) {
+			t.Errorf("nginxRootCases lists %s, which is no case of %v that calls requireShadowRoot", name,
+				nginxRootSources)
+		}
+	}
+	for _, nonRoot := range []string{"TestReadShadowInputDocker", "TestShadowInputDockerKeySet",
+		"TestDockerShadowAppArmorStaged", "TestContainerCgroups", "TestDockerShadowReplaced",
+		"TestDockerShadowSELinuxRefused", "TestReapGroup"} {
+		if slices.Contains(nginxRootCases, nonRoot) {
+			t.Errorf("nginxRootCases lists the non-root case %s", nonRoot)
+		}
+	}
+	// The scan itself: a planted case is found.
+	if got := rootCaseNames("x\nfunc TestPlanted(t *testing.T) {\n\trequireShadowRoot(t)\n}\n"); !slices.Equal(got,
+		[]string{"TestPlanted"}) {
+		t.Errorf("rootCaseNames of a planted case: %q", got)
+	}
 }
 
 // nginxRootProblems checks nginx-root.log's results: no case fails, and

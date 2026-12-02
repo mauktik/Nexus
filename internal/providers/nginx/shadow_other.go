@@ -28,6 +28,11 @@ func (noShadow) Test(context.Context, string, string) (TestOutput, error) {
 // platform every test fails with "shadow tests need Linux".
 func newShadowTester(string, helperInput, io.Writer) ShadowTester { return noShadow{} }
 
+// dockerShadowFor is newDockerShadowTester's tester: on this platform every
+// docker shadow test fails with "shadow tests need Linux", as a host one
+// does.
+func dockerShadowFor(string, helperInput, io.Writer, *dockerEnv) ShadowTester { return noShadow{} }
+
 // shadowChild is `nexusd nginx-op shadow-test --dir D`, which needs Linux.
 func shadowChild(_ string, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "nexusd %s shadow-test: %v\n", HelperCommand, errShadowNeedsLinux)

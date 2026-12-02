@@ -2741,19 +2741,29 @@ func (s *confineSrc) calls(fn *ast.FuncDecl) []string {
 		if !ok {
 			return true
 		}
-		sel, ok := c.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		x, ok := sel.X.(*ast.Ident)
-		if !ok || (x.Name != "unix" && x.Name != "syscall" && x.Name != "os") {
+		var pkg, name string
+		switch f := c.Fun.(type) {
+		case *ast.Ident:
+			// WI 5.3's file-reading seam of containerCgroups is os.ReadFile
+			// in production; only _test.go files set it.
+			if f.Name != "readCgroupFile" {
+				return true
+			}
+			pkg, name = "os", "ReadFile"
+		case *ast.SelectorExpr:
+			x, ok := f.X.(*ast.Ident)
+			if !ok || (x.Name != "unix" && x.Name != "syscall" && x.Name != "os") {
+				return true
+			}
+			pkg, name = x.Name, f.Sel.Name
+		default:
 			return true
 		}
 		args := make([]string, len(c.Args))
 		for i, a := range c.Args {
 			args[i] = s.arg(a)
 		}
-		out = append(out, x.Name+"."+sel.Sel.Name+"("+strings.Join(args, ", ")+")")
+		out = append(out, pkg+"."+name+"("+strings.Join(args, ", ")+")")
 		return true
 	})
 	return out
@@ -3067,7 +3077,9 @@ func confineParityProblems(probe, shipped *confineSrc) []string {
 		for _, q := range joinSequenceProblems(shipped.calls(sf), probe.calls(pf)) {
 			p = append(p, fmt.Sprintf("probe/main.go differs from the shipped %s: %s", name, q))
 		}
-		if probe.render(pf.Body) != shipped.render(sf.Body) {
+		// WI 5.3's file-reading seam of containerCgroups is os.ReadFile in
+		// production; only _test.go files set it.
+		if probe.render(pf.Body) != strings.ReplaceAll(shipped.render(sf.Body), "readCgroupFile(", "os.ReadFile(") {
 			p = append(p, fmt.Sprintf("probe/main.go's %s is not identical to the shipped one", name))
 		}
 	}
