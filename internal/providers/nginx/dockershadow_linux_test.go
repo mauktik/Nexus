@@ -1995,15 +1995,20 @@ func TestDockerShadowHelperKilled(t *testing.T) {
 			t.Fatal(err)
 		}
 		// A failure below must not leave the helper, or a stopped child, behind
-		// (CR-19). Both calls are harmless after the normal path.
+		// (CR-19). The helper's calls go through os.Process and are harmless
+		// after the normal path. The child is a bare PID that the test may have
+		// reaped, so it is killed only if it is still the process found (CR-23:
+		// the same start time).
+		var childStart string
 		t.Cleanup(func() {
 			_ = h.Process.Kill()
 			_ = h.Wait()
-			if child > 0 {
+			if st, err := statStartTime(child); child > 0 && childStart != "" && err == nil && st == childStart {
 				_ = syscall.Kill(child, syscall.SIGKILL)
 			}
 		})
 		nginx, child = waitForShadowNginx(t, r.fc, h.Process.Pid)
+		childStart, _ = statStartTime(child)
 		if residual {
 			if err := syscall.Kill(child, syscall.SIGSTOP); err != nil {
 				t.Fatal(err)

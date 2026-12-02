@@ -75,8 +75,12 @@ func (x execTester) Test(ctx context.Context) (TestOutput, error) {
 	// binary, not an invalid configuration (CR-13): as in host mode, a test
 	// that could not run.
 	if (code == 126 || code == 127) && (len(w.buf) == 0 || bytes.Contains(w.buf, []byte("OCI runtime exec failed"))) {
-		return TestOutput{}, fmt.Errorf("nginx -t could not run in container %s: the runtime could not start %s "+
-			"(exit %d): %s", x.t.ref(), x.nginx, code, strings.TrimSpace(string(validUTF8Prefix(w.buf))))
+		msg := fmt.Sprintf("nginx -t could not run in container %s: the runtime could not start %s (exit %d)",
+			x.t.ref(), x.nginx, code)
+		if out := strings.TrimSpace(string(validUTF8Prefix(w.buf))); out != "" {
+			msg += ": " + out
+		}
+		return TestOutput{}, errors.New(msg)
 	}
 	// A failed write to the log only stops the copy there (capWriter): the
 	// result still has the output, which is what the test reports.

@@ -28,9 +28,11 @@
 # (detach.log, ops.log) and as an unprivileged user (detach-nonroot.log,
 # ops-nonroot.log), with the harness nexusd as their supervisor executable.
 # After it, TestParitySuitesRanAsRoot reads those logs and test.log
-# (parity-check.log). Last, internal/svcctl's TestLiveMatrix drives the
-# container's real nginx through the detected init system as root
-# (NEXUS_SVCCTL_LIVE=1, svcctl-live.log). Both images carry the
+# (parity-check.log); TestNginxRootSuiteRan, TestNginxLinuxSuiteRan and
+# TestNginxDockerT1Ran, each its own verdict, read the nginx logs there too.
+# Last, internal/svcctl's TestLiveMatrix drives the container's real nginx
+# through the detected init system as root (NEXUS_SVCCTL_LIVE=1,
+# svcctl-live.log). Both images carry the
 # distribution's nginx and curl for the nginx T1 suite (nginx-provider WI
 # 7.1), whose TC-113 reads internal/svcctl's captures through the svcctltest
 # fake: they are copied to /harness/src/<module path>/internal/svcctl/testdata,
@@ -847,7 +849,7 @@ run_nginx_root() {
 	docker exec -w /harness/parity/nginx -e NEXUS_TEST_SUPERVISOR=/usr/local/bin/nexusd \
 		-e NEXUS_TEST_FAKENGINX=/harness/parity/nginx/fakenginx -e TMPDIR=/harness-tmp/root \
 		-e "NEXUS_NGINX_JOIN_PID=$pid" -e "NEXUS_NGINX_JOIN_HOSTNAME=$host" -e "NEXUS_NGINX_JOIN_PORT=$port" \
-		-e "NEXUS_NGINX_JOIN_MARKER=$marker" -e NEXUS_NGINX_JOIN_REQUIRED=1 "$container" \
+		-e "NEXUS_NGINX_JOIN_MARKER=$marker" -e NEXUS_NGINX_JOIN_REQUIRED=1 -e NEXUS_NGINX_SECCOMP_REQUIRED=1 "$container" \
 		/harness/parity/nginx/nginx.test -test.v -test.count=1 -test.timeout=20m -test.run 'Join|FakeContainer|Shadow' \
 		>"$LOGS/nginx-root.log" 2>&1
 	rc=$?
@@ -863,7 +865,7 @@ run_nginx_root() {
 # (nginx-docker-runtime CR-1): the Linux-only cases that need no root, which
 # the macOS `make check` skips and the root run above does not name. The
 # names are nginxLinuxCases of test/integration/platform_test.go, the one
-# list TestNginxLinuxCasesComplete keeps whole and TestParitySuitesRanAsRoot
+# list TestNginxLinuxCasesComplete keeps whole and TestNginxLinuxSuiteRan
 # checks nginx-linux.log against: each must PASS, none may skip.
 run_nginx_linux() {
 	local cases rc
@@ -875,7 +877,7 @@ run_nginx_linux() {
 	docker exec -w /harness/parity/nginx "$container" setpriv --reuid=nexusparity --regid=nexusparity \
 		--clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 		HOME=/harness-tmp/nexusparity TMPDIR=/harness-tmp/nexusparity NEXUS_TEST_SUPERVISOR=/usr/local/bin/nexusd \
-		NEXUS_TEST_FAKENGINX=/harness/parity/nginx/fakenginx NEXUS_NGINX_JOIN_REQUIRED=1 \
+		NEXUS_TEST_FAKENGINX=/harness/parity/nginx/fakenginx NEXUS_NGINX_JOIN_REQUIRED=1 NEXUS_NGINX_SECCOMP_REQUIRED=1 \
 		/harness/parity/nginx/nginx.test -test.v -test.count=1 -test.timeout=20m -test.run "^($cases)\$" \
 		>"$LOGS/nginx-linux.log" 2>&1
 	rc=$?
@@ -940,7 +942,7 @@ args=(-test.v -test.count=1 -test.timeout=60m)
 # TC-46 reads the whole test.log, so it runs after this, on its own. The
 # Pi-hole tests need the Pi-hole image (make test-harness-pihole), so every
 # other image skips them; -test.skip takes one pattern.
-skip='^TestParitySuitesRanAsRoot$'
+skip='^(TestParitySuitesRanAsRoot|TestNginxRootSuiteRan|TestNginxLinuxSuiteRan|TestNginxDockerT1Ran)$'
 [ -n "$PIHOLE" ] || skip="$skip|^TestPihole"
 args+=(-test.skip "$skip")
 # shellcheck disable=SC2206 # TESTFLAGS is word-split on purpose.
@@ -983,10 +985,14 @@ if [ "$PARITY" = 1 ]; then
 	set +e
 	docker exec -w /harness -e NEXUS_HARNESS=1 -e "NEXUS_HARNESS_ARCH=$goarch" -e NEXUS_HARNESS_LOGS=/harness/logs \
 		-e "NEXUS_HARNESS_NGINX_DOCKER_T1=$t1" \
-		"$container" /harness/integration.test -test.v -test.count=1 -test.run '^TestParitySuitesRanAsRoot$' 2>&1 |
+		"$container" /harness/integration.test -test.v -test.count=1 \
+		-test.run '^(TestParitySuitesRanAsRoot|TestNginxRootSuiteRan|TestNginxLinuxSuiteRan|TestNginxDockerT1Ran)$' 2>&1 |
 		tee "$LOGS/parity-check.log"
 	check=${PIPESTATUS[0]}
 	set -e
+	# CR-21: the nginx gates' own verdicts, whatever TestParitySuitesRanAsRoot says.
+	say "nginx gates: $(sed -nE 's/^--- ([A-Z]+): (TestNginx(Root|Linux)SuiteRan|TestNginxDockerT1Ran) .*/\2 \1/p' \
+		"$LOGS/parity-check.log" | paste -sd, -)"
 	say "parity check exited $check, parity suites $parity_status"
 	[ $status -ne 0 ] || status=$check
 	[ $status -ne 0 ] || status=$parity_status

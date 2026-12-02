@@ -18,6 +18,10 @@ const (
 	// requireSourcesEnv is the harness's: run.sh copies the sources the
 	// source halves read beside the test binary, and sets it.
 	requireSourcesEnv = "NEXUS_NGINX_JOIN_REQUIRED"
+	// requireSeccompEnv is the harness's too: the seccomp filter test's
+	// control needs an environment with no filter of its own (CR-25), a
+	// condition of the container, not of the join or the sources.
+	requireSeccompEnv = "NEXUS_NGINX_SECCOMP_REQUIRED"
 	// requireGitBaseEnv is the release path's: it runs in a clone that has
 	// the base commit.
 	requireGitBaseEnv = "NEXUS_REQUIRE_GIT_BASE"

@@ -382,10 +382,10 @@ func (d *dockerEnv) reload(ctx context.Context, r ProcReader, m Master, nginxPat
 			mismatch.reason)
 	case errors.Is(err, syscall.ESRCH):
 		return notSent(false, "nginx master %d exited before the HUP; no HUP was sent", m.PID)
-	case errors.Is(err, syscall.ENOSYS):
-		return notSent(false, "sending the HUP needs pidfd_open (Linux 5.3 or later): %v; no HUP was sent", err)
-	case errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES):
-		return notSent(false, "the kernel refused the HUP to nginx master %d: %v; no HUP was sent", m.PID, err)
+	case errors.Is(err, syscall.ENOSYS), errors.Is(err, syscall.EPERM), errors.Is(err, syscall.EACCES):
+		// pidfdError already says which refusal it is (pidfd_open needs Linux
+		// 5.3 or later; the kernel refused the send) and names the process.
+		return notSent(false, "%v; no HUP was sent", err)
 	}
 	return notSent(false, "the HUP to nginx master %d could not be sent: %v; no HUP was sent", m.PID, err)
 }

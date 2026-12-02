@@ -488,7 +488,7 @@ func TestShadowFilterRules(t *testing.T) {
 	// from the required list: unfiltered, their results depend on the host's
 	// sysctls and threading, so they may give EPERM or EINVAL anyway.
 	if baseline != "" && baseline != "0" {
-		logUnlessRequired(t, requireSourcesEnv, "the test runs under %s seccomp filters of its own environment: "+
+		logUnlessRequired(t, requireSeccompEnv, "the test runs under %s seccomp filters of its own environment: "+
 			"the control's results are the environment's, so its required list is not checked:\n%s", baseline,
 			reported)
 	} else {
@@ -1099,7 +1099,7 @@ func TestRunNginxChildTermGuard(t *testing.T) {
 				} else {
 					notForked++
 				}
-				// Both outcomes seen: 20 more re-execs are plenty (CR-15).
+				// Both outcomes seen: 20 re-execs in the round are plenty (CR-15).
 				if forked > 0 && notForked > 0 && i >= 19 {
 					break
 				}

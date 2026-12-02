@@ -299,7 +299,7 @@ type recSignal struct {
 	calls     atomic.Int64
 	// refuse, when set, is the kernel's refusal of the send: signal returns
 	// it before the identity re-check, as pidfd_open or pidfd_send_signal
-	// would (ENOSYS, EPERM, EACCES).
+	// would (ENOSYS, EPERM, EACCES), shaped as pidfdError shapes it.
 	refuse error
 }
 

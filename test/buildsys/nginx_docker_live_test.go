@@ -1181,6 +1181,18 @@ func TestNginxDockerCheckTranscriptLocation(t *testing.T) {
 		if out, code := run(t, sh.work, env, "sh", script, "--transcript", tr); code != 0 {
 			t.Errorf("an ignored transcript: exit %d\n%s", code, out)
 		}
+		// CR-22: a relative --transcript with a directory part is judged by
+		// its name inside that directory, not resolved twice.
+		if err := os.MkdirAll(filepath.Join(repo, "out"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("/out/nginx-docker-check-*.txt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rel := filepath.Join("out", "nginx-docker-check-y.txt")
+		if out, code := run(t, repo, env, "sh", script, "--transcript", rel); code != 0 {
+			t.Errorf("an ignored relative transcript %s: exit %d\n%s", rel, code, out)
+		}
 	})
 }
 

@@ -230,10 +230,11 @@ if [ -z "$TRANSCRIPT" ]; then
 fi
 # The raw transcript names the real host, NEXUS_URL and paths, and this
 # repository is public: refuse a transcript inside a git work tree unless git
-# ignores that name.
+# ignores that name. (git -C moves into the directory first, so it is given
+# the name alone: a relative path would be resolved twice.)
 _tdir=$(dirname "$TRANSCRIPT")
 if [ "$(git -C "$_tdir" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] &&
-	! git -C "$_tdir" check-ignore -q -- "$TRANSCRIPT" 2>/dev/null; then
+	! git -C "$_tdir" check-ignore -q -- "$(basename "$TRANSCRIPT")" 2>/dev/null; then
 	echo "$PROG: the transcript $TRANSCRIPT is inside a git work tree and not ignored: it holds real host names and paths. Write it outside the checkout (the default), or under a name .gitignore covers" >&2
 	exit 2
 fi
@@ -439,8 +440,14 @@ host_root() {
 # command can hang the run or its cleanup for longer than 5 minutes.
 host_timeout() {
 	HXT=
-	hx 'command -v timeout >/dev/null 2>&1'
-	[ "$HX_RC" -ne 0 ] || HXT='timeout 300'
+	# Run it, not just find it: a BusyBox before 1.30 has `timeout -t N`, and
+	# "timeout 300" there fails every host command (CR-25).
+	hx 'timeout 300 true >/dev/null 2>&1'
+	if [ "$HX_RC" -eq 0 ]; then
+		HXT='timeout 300'
+	else
+		echo "$PROG: warning: the host's timeout does not take a plain duration: its commands are not time-bounded" >&2
+	fi
 }
 
 host_in_container() {

@@ -4,8 +4,6 @@
 package nginx
 
 import (
-	"errors"
-	"fmt"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -41,18 +39,4 @@ func pidfdSignal(pid int, sig syscall.Signal, same func() error) error {
 		return pidfdError("pidfd_send_signal", pid, sig, err)
 	}
 	return nil
-}
-
-// pidfdError says why sig was not sent to pid by call, wrapping the errno.
-func pidfdError(call string, pid int, sig syscall.Signal, err error) error {
-	switch {
-	case errors.Is(err, unix.ESRCH):
-		return fmt.Errorf("%s of process %d: the process is gone; %s was not sent: %w", call, pid, unix.SignalName(sig), err)
-	case errors.Is(err, unix.ENOSYS):
-		return fmt.Errorf("%s of process %d: sending %s by pidfd needs pidfd_open (Linux 5.3 or later); it was not "+
-			"sent: %w", call, pid, unix.SignalName(sig), err)
-	case errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES):
-		return fmt.Errorf("%s of process %d: refused; %s was not sent: %w", call, pid, unix.SignalName(sig), err)
-	}
-	return fmt.Errorf("%s of process %d: %s was not sent: %w", call, pid, unix.SignalName(sig), err)
 }

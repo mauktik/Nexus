@@ -249,6 +249,9 @@ var nginxRootCases = []string{
 	"TestDockerShadowContainerStoppedMidTest",
 	// CR-7: joinContainer's private remount, against a shared bind.
 	"TestJoinRemountIsolatesSharedBind",
+	// SEC-1 and SEC-2: the include directory's ancestor swap, and the pin on
+	// the container's main process once it is gone.
+	"TestDockerShadowIncludeDirAncestorSwap", "TestDockerShadowPinGone",
 }
 
 // nginxRootSources are the nginx package's files of T0-root cases, and
@@ -257,7 +260,8 @@ var nginxRootCases = []string{
 // gate is joinEnv's.
 var (
 	nginxRootSources = []string{"dockershadow_linux_test.go", "nsjoin_linux_test.go",
-		"fakecontainer_linux_test.go", "nsjoin_shared_linux_test.go"}
+		"fakecontainer_linux_test.go", "nsjoin_shared_linux_test.go", "dockershadow_pin_linux_test.go",
+		"dockershadow_swap_linux_test.go"}
 	nginxRootCasesNotHere = []string{"TestShadowMatchesLiveAndLeavesHostUnchanged", "TestShadowTreeConstruction",
 		"TestShadowPropagationPrivate", "TestShadowSizeCap", "TestShadowMakesMissingPidDir",
 		"TestShadowChildNeedsOwnNamespace", "TestJoinRealContainer"}
@@ -414,6 +418,8 @@ var nginxLinuxCases = []string{
 	"TestShadowInputDockerKeySet",
 	// CR-12: containerCgroups' mount-root boundary and the mountinfo unescape.
 	"TestContainerCgroupsBoundary", "TestUnescape",
+	// SEC-2: the pin's no-pidfd refusal, and the /proc/<pid>/stat start time.
+	"TestDockerShadowPinNoPidfd", "TestStatStartTime",
 	// The shadow selection's Linux branch (its helper.go source half needs
 	// run.sh's copy).
 	"TestDockerShadowSelection",
@@ -672,14 +678,57 @@ func TestNginxDockerT1CasesChecked(t *testing.T) {
 	}
 }
 
-// nginx-provider TC-46: Parity suites run as root on both harnesses, and
-// gated cases are not silently skipped. run.sh runs this test on its own,
-// after integration.test, with the logs copied to $NEXUS_HARNESS_LOGS.
-func TestParitySuitesRanAsRoot(t *testing.T) {
+// harnessLogs is the directory run.sh copied the harness logs to. The tests
+// that read it run on their own, after integration.test (run.sh skips them
+// in that run).
+func harnessLogs(t *testing.T) string {
+	t.Helper()
 	dir := os.Getenv("NEXUS_HARNESS_LOGS")
 	if dir == "" {
 		t.Fatal("NEXUS_HARNESS_LOGS is unset: run.sh runs this after the parity suites and integration.test")
 	}
+	return dir
+}
+
+// nginx-docker-runtime TC-78, CR-21: the nginx package's T0-root cases ran as
+// root and passed. Its verdict is its own test, so a regression here is not
+// hidden inside TestParitySuitesRanAsRoot, which the known test.log FAILs
+// keep red.
+func TestNginxRootSuiteRan(t *testing.T) {
+	for _, p := range nginxRootProblems(readResults(t, filepath.Join(harnessLogs(t), "nginx-root.log"))) {
+		t.Error(p)
+	}
+}
+
+// nginx-docker-runtime CR-1, CR-21: the T0-linux cases ran as the
+// unprivileged parity user and passed.
+func TestNginxLinuxSuiteRan(t *testing.T) {
+	for _, p := range nginxLinuxProblems(readResults(t, filepath.Join(harnessLogs(t), "nginx-linux.log"))) {
+		t.Error(p)
+	}
+}
+
+// nginx-docker-runtime CR-8, CR-21: the docker T1 cases ran and passed in
+// test.log. run.sh sets NEXUS_HARNESS_NGINX_DOCKER_T1=0 on a narrowed run
+// (RUN) and on the Pi-hole image, which has no nested Engine.
+func TestNginxDockerT1Ran(t *testing.T) {
+	switch v := os.Getenv("NEXUS_HARNESS_NGINX_DOCKER_T1"); v {
+	case "1":
+	case "0":
+		t.Skip("the nginx docker T1 cases are not required on this run (RUN is set, or the Pi-hole image)")
+	default:
+		t.Fatalf("NEXUS_HARNESS_NGINX_DOCKER_T1 is %q: run.sh sets it to 1 or 0", v)
+	}
+	for _, p := range nginxDockerT1Problems(readResults(t, filepath.Join(harnessLogs(t), "test.log"))) {
+		t.Error(p)
+	}
+}
+
+// nginx-provider TC-46: Parity suites run as root on both harnesses, and
+// gated cases are not silently skipped. run.sh runs this test on its own,
+// after integration.test, with the logs copied to $NEXUS_HARNESS_LOGS.
+func TestParitySuitesRanAsRoot(t *testing.T) {
+	dir := harnessLogs(t)
 	here := detectedInit()
 	other := map[platform.InitSystem]platform.InitSystem{platform.Systemd: platform.OpenRC, platform.OpenRC: platform.Systemd}[here]
 	if other == "" {
@@ -724,14 +773,8 @@ func TestParitySuitesRanAsRoot(t *testing.T) {
 			}
 		}
 	}
-	// The nginx package's T0-root cases as root (nginx-docker-runtime TC-78).
-	for _, p := range nginxRootProblems(readResults(t, filepath.Join(dir, "nginx-root.log"))) {
-		t.Error(p)
-	}
-	// The nginx package's T0-linux cases as the unprivileged user (CR-1).
-	for _, p := range nginxLinuxProblems(readResults(t, filepath.Join(dir, "nginx-linux.log"))) {
-		t.Error(p)
-	}
+	// The nginx gates (T0-root, T0-linux and docker T1) report under their own
+	// test names below, not here (CR-21).
 	// The same suites as an unprivileged user pass too; there the root-only
 	// cases skip with "needs root" (CON-10 is the process backend without
 	// a cgroup).
@@ -756,15 +799,6 @@ func TestParitySuitesRanAsRoot(t *testing.T) {
 	// requireInit's reason; any other skip naming root, cgroups or an init
 	// system fails.
 	rs := readResults(t, filepath.Join(dir, "test.log"))
-	// CR-8: the nginx docker T1 cases ran and passed, unless run.sh narrowed
-	// the run (RUN) or this is the Pi-hole image, which has no nested Engine.
-	if os.Getenv("NEXUS_HARNESS_NGINX_DOCKER_T1") == "1" {
-		for _, p := range nginxDockerT1Problems(rs) {
-			t.Error(p)
-		}
-	} else {
-		t.Logf("test.log: the nginx docker T1 cases are not required on this run (RUN is set, or the Pi-hole image)")
-	}
 	var gated []string
 	for _, r := range rs {
 		if r.verdict == "FAIL" {
