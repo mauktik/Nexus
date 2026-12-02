@@ -401,9 +401,11 @@ container's own processes read:
    site's enabled name, and mounts the copy over `container.includeDir`.
    The tmpfs is created detached and attached to the directory the child
    already opened and checked (`fsopen`, `fsmount` and `move_mount`), and
-   every later step works on descriptors. No path in the container's
-   filesystem is looked up again after the child holds host-root
-   credentials, so a container that renames the directories above
+   every later step works on descriptors. The only path looked up again
+   after the child holds host-root credentials is its own setup procfs
+   (`/proc/self/fd/...`), which the container cannot rename, unmount or
+   reach; no other path in the container's filesystem is. So a container
+   that renames the directories above
    `container.includeDir` while the test runs, or swaps one for a symlink,
    cannot redirect where the child writes. Linux 5.2 or later has the
    mount calls; on an older kernel the test fails with
@@ -664,8 +666,10 @@ the same relative path under its destination. In the example the bind
 `container.includeDir: /etc/nginx/conf.d`; a bind of `/srv/nginx/conf.d`
 at `/etc/nginx/conf.d` would too. A read-only bind is accepted: Nexus
 writes on the host side. **Bind it read-only (`:ro`).** A read-write bind
-is accepted too, with a warning in the nexusd log (once per bind), but the
-container's root, which is uid 0 with no user namespace, can then create,
+is accepted too, with a warning in the nexusd log (once per bind), as is any
+other read-write bind of the host `includeDir` or of a directory above it
+(for example `-v /srv/nginx:/data`), even when the include bind itself is
+read-only. The container's root, which is uid 0 with no user namespace, can then create,
 replace and change files in the host `includeDir`. The root-only check on
 the host's directory cannot see that, and it gives a compromised container
 control of the file names, contents and modes that Nexus later lists,

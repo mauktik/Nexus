@@ -318,7 +318,8 @@ keyrings, open host block devices, or escape its limits.
 The child holds host-root credentials until it narrows them, and the
 container owns the filesystem it walks. So after it opens
 `container.includeDir` and checks it is the host's directory, it looks up
-no path in the container again: the copy's tmpfs is mounted detached and
+no path in the container again except its own setup procfs
+(`/proc/self/fd/...`), which the container cannot reach: the copy's tmpfs is mounted detached and
 attached to that open directory by descriptor (`fsopen`, `fsmount`,
 `move_mount`), and the copy's owner, mode and files, and the bind mounts of
 its subdirectories, go through descriptors, never `chmod` or `chown` by

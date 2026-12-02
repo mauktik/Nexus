@@ -142,7 +142,7 @@ func (p *Provider) preflightDocker(ctx context.Context, s Settings) provider.Sta
 	if ds, ok := includeDirStatus(s); !ok {
 		return ds
 	}
-	if rw, bind := includeBindWritable(r.Mounts, s.Container.IncludeDir); rw {
+	if rw, bind := includeBindWritable(r.Mounts, s.IncludeDir, s.Container.IncludeDir); rw {
 		p.warnWritableBind(name, bind, s.IncludeDir)
 	}
 
@@ -232,11 +232,16 @@ func mountCoverage(mounts []container.MountPoint, hostDir, ctrDir string) (ok bo
 	return false, fmt.Sprintf("covers includeDir %s at %s; %s (%s)", hostDir, ctrDir, list, why)
 }
 
-// includeBindWritable reports whether the mount that decides what ctrDir is
-// (mountCoverage's choice: the longest Destination that is ctrDir or a
-// parent) is read-write, and names it as Source -> Destination.
-func includeBindWritable(mounts []container.MountPoint, ctrDir string) (rw bool, bind string) {
-	ctrDir = path.Clean(ctrDir)
+// includeBindWritable reports whether the container can write the host
+// includeDir through a read-write bind, and names each such bind as
+// Source -> Destination, comma-separated. Two kinds count: the mount that
+// decides what ctrDir is (mountCoverage's choice: the longest Destination
+// that is ctrDir or a parent), and any other read-write bind whose Source is
+// hostDir or a parent of it, mounted anywhere in the container (SEC-6): a
+// read-only deciding bind does not stop container root from writing the same
+// host directory through that other bind.
+func includeBindWritable(mounts []container.MountPoint, hostDir, ctrDir string) (rw bool, binds string) {
+	hostDir, ctrDir = path.Clean(hostDir), path.Clean(ctrDir)
 	var top *container.MountPoint
 	for i := range mounts {
 		m := &mounts[i]
@@ -245,14 +250,29 @@ func includeBindWritable(mounts []container.MountPoint, ctrDir string) (rw bool,
 			top = m
 		}
 	}
-	if top == nil {
-		return false, ""
+	var names []string
+	seen := map[*container.MountPoint]bool{}
+	add := func(m *container.MountPoint) {
+		if !seen[m] {
+			seen[m] = true
+			names = append(names, m.Source+" -> "+m.Destination)
+		}
 	}
-	return top.RW, top.Source + " -> " + top.Destination
+	if top != nil && top.RW {
+		add(top)
+	}
+	for i := range mounts {
+		m := &mounts[i]
+		if _, covers := relBeneath(hostDir, path.Clean(m.Source)); m.Type == mount.TypeBind && m.RW && covers {
+			add(m)
+		}
+	}
+	return len(names) > 0, strings.Join(names, ", ")
 }
 
 // warnWritableBind logs, once per bind, that the container's root can write
-// the host includeDir through a read-write bind (SEC-3). It does not make the
+// the host includeDir through a read-write bind (SEC-3, SEC-6: the bind may
+// be any mount of includeDir or a parent of it). It does not make the
 // provider unavailable: docs/nginx.md recommends `:ro`, and nexus writes on
 // the host side either way.
 func (p *Provider) warnWritableBind(name, bind, includeDir string) {

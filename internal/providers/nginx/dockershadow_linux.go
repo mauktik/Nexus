@@ -886,12 +886,14 @@ func (s dockerShadow) prepare(ctx context.Context) (dockerShadowInput, []*os.Fil
 		closeFiles(files)
 		return dockerShadowInput{}, nil, err
 	}
-	// Pin the process, not the number (SEC-2): while the pidfd is open the
-	// kernel does not hand pid to another process, and the identity read
-	// below (start time, then a liveness check through the pidfd) shows
-	// that every /proc/<pid> file read between them described one process.
-	// The Engine's second inspect, which can lag the kernel, is no longer
-	// the only guard.
+	// Pin the process, not the number (SEC-2). The pidfd does not keep the
+	// number from being reused: the kernel frees the PID when the process is
+	// reaped, whatever pidfds remain. What makes this safe is the liveness
+	// check through the pidfd below (signal 0 after the reads): if the pinned
+	// process is still unreaped then, the number named it for every
+	// /proc/<pid> file read before. Do not drop that check as redundant. The
+	// Engine's second inspect, which can lag the kernel, is no longer the
+	// only guard.
 	pfd, err := pidfdOpen(pid, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOSYS) {

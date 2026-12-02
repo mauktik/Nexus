@@ -53,6 +53,13 @@ SecurityOptions `apparmor`, `seccomp` builtin and `cgroupns`, no `rootless`
 or `userns`). The image is the official `nginx:1.30.8` (Debian, usrmerged),
 digest below. The committed readbacks are this run's.
 
+Note on `tmpfs.txt`: it records the probe's tmpfs step, which mounts the
+copy by path (`mount(2)` on the opened directory's `/proc/self/fd` path).
+The shipped code (`mountShadowTmpfs`) instead creates the tmpfs detached and
+attaches it with `fsopen`, `fsmount` and `move_mount`, so this readback
+evidences the earlier path-based approach, not the shipped mechanism. The
+probe was left unchanged.
+
 `test/harness/run.sh spike` (host kind `harness-nested`) was also run on
 the same date, against the harness container's nested Engine (Engine
 29.1, containerd 2.2, runc 1.4, the same kernel, AppArmor enabled but
