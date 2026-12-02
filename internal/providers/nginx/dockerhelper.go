@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -40,6 +42,10 @@ type dockerEnv struct {
 	// eng is the env's only Engine handle (F22): the controller, the exec
 	// tester and tail read it at each call and never copy it.
 	target *dockerTarget
+	// validate identifies pid as the container's nginx master (FR-9): the
+	// docker master policy, which pins the container's PID namespace on its
+	// first call in the operation (F7). It is identifyMaster.
+	validate func(ctx context.Context, r ProcReader, pid int, nginxPath string) (Master, error)
 	// unsupported is the phase gate (FR-12): why feature ("reload",
 	// "shadow") cannot run yet with runtime docker, or "" once it ships.
 	unsupported func(feature string) string
@@ -49,6 +55,11 @@ type dockerEnv struct {
 	// close releases what the env holds. runAction calls it once the action
 	// is done.
 	close func()
+
+	// mu guards pidNS, the container's PID namespace as pinned by the
+	// operation's first identification, or "" before it.
+	mu    sync.Mutex
+	pidNS string
 }
 
 // newDockerEnv builds the env of a docker-mode operation: one Engine client
@@ -69,6 +80,7 @@ func newDockerEnv(in helperInput, out io.Writer) (env, error) {
 	t := &dockerTarget{eng: eng, name: in.Container.Name, timeout: in.Settings.StateTimeout, log: out, pin: true}
 	d := &dockerEnv{target: t, unsupported: dockerUnsupported}
 	d.tail = d.logTail
+	d.validate = d.identifyMaster
 	// The handle is read when the env closes, as every other use reads it.
 	d.close = func() { _ = d.target.eng.Close() }
 	return env{
@@ -79,6 +91,97 @@ func newDockerEnv(in helperInput, out io.Writer) (env, error) {
 		out:    out,
 		docker: d,
 	}, nil
+}
+
+// identifyMaster is dockerEnv.validate (Data Flow 5 step 2): pid, the
+// container's State.Pid, must be the container's nginx master. The checks
+// are validateMaster's: the exe is nginxPath (container.nginx) or its
+// " (deleted)" form, as the host's /proc/<pid>/exe link shows it (A-7), the
+// title is the nginx master's, the real uid is root's, and the PID namespace
+// is the one pinned for the operation.
+//
+// The first call in the operation pins the namespace (pinPIDNamespace),
+// which makes the identification's one Engine call, with ctx (F10). Every
+// later call reads only the host's /proc, so WI 4.2's identity re-check
+// before the HUP makes no Engine call, returns a Master equal to the first
+// for the same process, and a different one, or a refusal, for a PID that
+// now names another process (A-54).
+func (d *dockerEnv) identifyMaster(ctx context.Context, r ProcReader, pid int, nginxPath string) (Master, error) {
+	p := d.masterPolicy(pid)
+	if pid > 0 {
+		// The pin comes first, so a container that started again during it
+		// is refused before any check of the process.
+		if _, _, err := p.wantNS(ctx, r); err != nil {
+			return Master{}, err
+		}
+	}
+	return validateMaster(ctx, r, pid, nginxPath, p)
+}
+
+// masterPolicy is the docker master policy for pid: the container is named
+// where the host policy names the init system, the namespace is the pinned
+// one, and a master not run by root is refused as rootless Docker or
+// user-namespace remapping, which are not supported (CON-5).
+func (d *dockerEnv) masterPolicy(pid int) masterPolicy {
+	name := d.target.ref()
+	return masterPolicy{
+		noPID: "the container " + name + " reports no main pid",
+		wantNS: func(ctx context.Context, r ProcReader) (string, string, error) {
+			ns, err := d.pinPIDNamespace(ctx, r, pid)
+			return ns, "container " + name + "'s", err
+		},
+		uidWhy: "rootless Docker and user-namespace remapping are not supported",
+		nsWhy:  "the container restarted during the operation",
+	}
+}
+
+// pinPIDNamespace returns the container's PID namespace, pinning it on the
+// operation's first call (Data Flow 5 step 2): it reads the namespace of
+// pid, which must be State.Pid of the target's last inspect (the Status
+// just before), then inspects the container again with ctx and requires the
+// same Pid and StartedAt. A container that started again between the two
+// reads is refused, and nothing is pinned, so the next call pins afresh; a
+// cancelled ctx likewise pins nothing. Once pinned, it makes no read at all.
+func (d *dockerEnv) pinPIDNamespace(ctx context.Context, r ProcReader, pid int) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pidNS != "" {
+		return d.pidNS, nil
+	}
+	t := d.target
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("the PID namespace of container %s was not pinned: %w", t.ref(), err)
+	}
+	last, ok := t.lastInspect()
+	if !ok || last.State == nil {
+		return "", fmt.Errorf("container %s was not inspected before its master was identified", t.ref())
+	}
+	if last.State.Pid != pid {
+		return "", fmt.Errorf("main pid %d is not container %s's main process (%d)", pid, t.ref(), last.State.Pid)
+	}
+	ns, err := r.PIDNamespace(pid)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("main pid %d is gone", pid)
+	}
+	if err != nil {
+		return "", fmt.Errorf("cannot read the PID namespace of main pid %d: %w", pid, err)
+	}
+	again, err := t.Inspect(ctx)
+	if err != nil {
+		return "", fmt.Errorf("container %s could not be inspected again to pin its PID namespace: %w", t.ref(), err)
+	}
+	if again.State == nil || again.State.Pid != pid || again.State.StartedAt != last.State.StartedAt {
+		nowPid, nowStarted := 0, ""
+		if again.State != nil {
+			nowPid, nowStarted = again.State.Pid, again.State.StartedAt
+		}
+		return "", fmt.Errorf("container %s started again while its master was identified: main pid %d started %s, "+
+			"now main pid %d started %s", t.ref(), pid, last.State.StartedAt, nowPid, nowStarted)
+	}
+	d.pidNS = ns
+	t.logf("docker: container %s's PID namespace is %s (main pid %d, started %s)", t.ref(), ns, pid,
+		last.State.StartedAt)
+	return ns, nil
 }
 
 // dockerUnsupported is the phase gate of this phase (FR-12): reload
