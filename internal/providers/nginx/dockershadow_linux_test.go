@@ -319,7 +319,7 @@ func TestDockerShadowWhatIf(t *testing.T) {
 	if out := results["invalid"].TestOutput; !strings.Contains(out, `unknown directive "INVALID" in /etc/nginx/conf.d/c.conf:`) {
 		t.Errorf("the invalid output does not name the candidate under its enabled name in /etc/nginx/conf.d:\n%s", out)
 	}
-	calls := readFakeCalls(t, filepath.Join(r.fc.rootfs, "usr/sbin/nginx"))
+	calls := readShadowCalls(t, filepath.Join(r.fc.rootfs, "usr/sbin/nginx"))
 	if len(calls) != 2 {
 		t.Fatalf("fakenginx in the fake ran %d times, want 2: %+v", len(calls), calls)
 	}
@@ -2523,4 +2523,34 @@ func checkShadowHostFields(t *testing.T, in shadowInput, doc map[string]any) {
 		in.SizeBytes != doc["sizeBytes"] {
 		t.Errorf("the host fields decode as %+v, want %v", in, doc)
 	}
+}
+
+// shadowCall is one line of fakenginx's call log with the fields TC-79 reads:
+// fakeCall's, plus the hostname, PID and marker fakenginx records. It is its
+// own type so helper_test.go, a base test file, stays unedited (TC-17).
+type shadowCall struct {
+	Argv          []string `json:"argv"`
+	IncludedFiles []string `json:"includedFiles"`
+	ExitCode      int      `json:"exitCode"`
+	Hostname      string   `json:"hostname"`
+	Pid           int      `json:"pid"`
+	Marker        bool     `json:"marker"`
+}
+
+// readShadowCalls reads <path>.json.calls, one shadowCall a line.
+func readShadowCalls(t *testing.T, path string) []shadowCall {
+	t.Helper()
+	b, err := os.ReadFile(path + ".json.calls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []shadowCall
+	for line := range bytes.Lines(b) {
+		var c shadowCall
+		if err := json.Unmarshal(line, &c); err != nil {
+			t.Fatalf("calls line %q: %v", line, err)
+		}
+		calls = append(calls, c)
+	}
+	return calls
 }
