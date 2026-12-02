@@ -47,15 +47,15 @@ because no shipped code has the attribute.
 ## The host
 
 `real-host`: an Ubuntu 24.04 LTS aarch64 VM (Lima-based) on the macOS dev
-host, kernel 6.8.0-100-generic, cgroup v2, AppArmor enabled, with a rootful
-Docker Engine 29.2.1 (containerd v2.2.1, runc 1.3.4, `overlayfs`,
+host, kernel 6.8, cgroup v2, AppArmor enabled, with a rootful
+Docker Engine 29.2 (containerd v2.2, runc 1.3, `overlayfs`,
 SecurityOptions `apparmor`, `seccomp` builtin and `cgroupns`, no `rootless`
 or `userns`). The image is the official `nginx:1.30.8` (Debian, usrmerged),
 digest below. The committed readbacks are this run's.
 
 `test/harness/run.sh spike` (host kind `harness-nested`) was also run on
 the same date, against the harness container's nested Engine (Engine
-29.1.3, containerd 2.2.2, runc 1.4.0, the same kernel, AppArmor enabled but
+29.1, containerd 2.2, runc 1.4, the same kernel, AppArmor enabled but
 no profile on the container). It ran `spike.sh --yes --host-kind
 harness-nested --out /harness/out/spike` and gave the same result: a live
 stand-in (`stand_state=R (running)`, `stand_exe=/usr/bin/sleep`),
@@ -124,14 +124,14 @@ container default (N-22).
 
 | File | Host kind | Kernel | Engine | runc | Image digest | Command | Date |
 |---|---|---|---|---|---|---|---|
-| `env.txt` | real-host | 6.8.0-100-generic | 29.2.1 | 1.3.4 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `uname -r; docker version; docker info; docker image inspect nginx:1.30.8` | 2026-12-01 |
-| `proc-master.txt` | real-host | 6.8.0-100-generic | 29.2.1 | 1.3.4 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `readlink, tr, awk and cat of host /proc/397831; docker inspect nginx` | 2026-12-01 |
-| `exec-pid.txt` | real-host | 6.8.0-100-generic | 29.2.1 | 1.3.4 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `curl --unix-socket /var/run/docker.sock ExecCreate (Cmd sleep 30, User 0, WorkingDir /), ExecStart (Detach), ExecInspect; docker exec nginx sh -c readlink -f command -v sleep; probe pidfd-kill --pid 397975 --ns pid:[4026532383] --exe /usr/bin/sleep --cmdline sleep 30` | 2026-12-01 |
-| `join.txt` | real-host | 6.8.0-100-generic | 29.2.1 | 1.3.4 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe join --pid 397831 --joins 100 --busy 32 --port 23576 --marker adb0a092f7223f3ad22803b6f5090b61` | 2026-12-01 |
-| `confine.txt` | real-host | 6.8.0-100-generic | 29.2.1 | 1.3.4 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe confine --pid 397831 --apparmor docker-default --sleep /usr/bin/sleep` | 2026-12-01 |
-| `devino.txt` | real-host | 6.8.0-100-generic | 29.2.1 | 1.3.4 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe devino --pid 397831 --host-dir /srv/nginx/nginx/conf.d --ctr-dir /etc/nginx/conf.d` | 2026-12-01 |
-| `tmpfs.txt` | real-host | 6.8.0-100-generic | 29.2.1 | 1.3.4 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe tmpfs --pid 397831 --dir /etc/nginx/conf.d --marker adb0a092f7223f3ad22803b6f5090b61; sha256sum of docker exec nginx cat /proc/1/mountinfo, of host /proc/397831/mountinfo and of the /srv/nginx/nginx/conf.d tree` | 2026-12-01 |
-| `confine-pdeathsig.txt` | real-host | 6.8.0-100-generic | 29.2.1 | 1.3.4 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe confine --pid 397831 --apparmor docker-default --sleep /usr/bin/sleep --neg-pdeathsig` | 2026-12-01 |
+| `env.txt` | real-host | 6.8 | 29.2 | 1.3 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `uname -r; docker version; docker info; docker image inspect nginx:1.30.8` | 2026-12-01 |
+| `proc-master.txt` | real-host | 6.8 | 29.2 | 1.3 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `readlink, tr, awk and cat of host /proc/4242; docker inspect nginx` | 2026-12-01 |
+| `exec-pid.txt` | real-host | 6.8 | 29.2 | 1.3 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `curl --unix-socket /var/run/docker.sock ExecCreate (Cmd sleep 30, User 0, WorkingDir /), ExecStart (Detach), ExecInspect; docker exec nginx sh -c readlink -f command -v sleep; probe pidfd-kill --pid 4243 --ns pid:[4026539001] --exe /usr/bin/sleep --cmdline sleep 30` | 2026-12-01 |
+| `join.txt` | real-host | 6.8 | 29.2 | 1.3 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe join --pid 4242 --joins 100 --busy 32 --port 23576 --marker adb0a092f7223f3ad22803b6f5090b61` | 2026-12-01 |
+| `confine.txt` | real-host | 6.8 | 29.2 | 1.3 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe confine --pid 4242 --apparmor docker-default --sleep /usr/bin/sleep` | 2026-12-01 |
+| `devino.txt` | real-host | 6.8 | 29.2 | 1.3 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe devino --pid 4242 --host-dir /srv/nginx/nginx/conf.d --ctr-dir /etc/nginx/conf.d` | 2026-12-01 |
+| `tmpfs.txt` | real-host | 6.8 | 29.2 | 1.3 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe tmpfs --pid 4242 --dir /etc/nginx/conf.d --marker adb0a092f7223f3ad22803b6f5090b61; sha256sum of docker exec nginx cat /proc/1/mountinfo, of host /proc/4242/mountinfo and of the /srv/nginx/nginx/conf.d tree` | 2026-12-01 |
+| `confine-pdeathsig.txt` | real-host | 6.8 | 29.2 | 1.3 | `nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9` | `probe confine --pid 4242 --apparmor docker-default --sleep /usr/bin/sleep --neg-pdeathsig` | 2026-12-01 |
 
 ## Verdicts
 
