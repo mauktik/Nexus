@@ -36,8 +36,8 @@ potentially root-equivalent.
 - (docker) Linux 5.3 or later, for `pidfd_open`: a reload, and an enable,
   disable or write that reloads, sends nginx's `SIGHUP` only by pidfd. See
   [Reload with `runtime: docker`](#reload-with-runtime-docker). The
-  shadow test also needs the new mount API (Linux 5.2 or later) and
-  refuses without it; see [Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
+  shadow test also pins the container's main process by pidfd and needs the
+  new mount API (Linux 5.2 or later), and refuses without them; see [Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
 - (both) The include directory, a real directory and not a symlink to one, owned
   by root and not writable by its group or by others. Whoever can change it
   can swap what the root helper checked for something else, so a directory
@@ -379,9 +379,11 @@ With `runtime: docker` the shadow test runs nginx inside the running
 container, as `docker exec nginx -t` would, without changing anything the
 container's own processes read:
 
-1. The helper inspects the container, opens its main process's
-   namespaces, reads its capability bounding set and its cgroup, and
-   inspects it again. A container that is stopped, paused or restarting,
+1. The helper inspects the container, pins its main process by pidfd (so
+   that a PID reused after the process exits cannot be read as the
+   container's), opens its namespaces, reads its capability bounding set
+   and its cgroup, checks the pidfd still names the process it started
+   with, and inspects the container again. A container that is stopped, paused or restarting,
    or that restarted in between, is not tested: `dependency-unavailable`,
    nothing tested.
 2. It starts a child, a `nexusd` process, that joins the container's

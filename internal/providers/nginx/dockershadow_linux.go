@@ -6,6 +6,7 @@
 package nginx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -770,6 +771,25 @@ func mountShadowTmpfs(inc int, size int64) (shadow int, err error) {
 	return shadow, nil
 }
 
+// statStartTime is the start time (field 22, in clock ticks since boot) of
+// /proc/<pid>/stat, a string: the comm field can hold spaces and parentheses,
+// so the fields are counted after its last closing parenthesis.
+func statStartTime(pid int) (string, error) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return "", err
+	}
+	i := bytes.LastIndexByte(b, ')')
+	if i < 0 {
+		return "", fmt.Errorf("/proc/%d/stat has no comm field", pid)
+	}
+	f := strings.Fields(string(b[i+1:])) // f[0] is field 3, the state
+	if len(f) < 20 {
+		return "", fmt.Errorf("/proc/%d/stat has %d fields after comm, want 20 or more", pid, len(f))
+	}
+	return f[19], nil
+}
+
 // ---- The helper's side (Data Flow 6 steps 1 to 3) ----
 
 // readCgroupFile reads /proc/<pid>/cgroup and /proc/self/mountinfo for
@@ -866,6 +886,26 @@ func (s dockerShadow) prepare(ctx context.Context) (dockerShadowInput, []*os.Fil
 		closeFiles(files)
 		return dockerShadowInput{}, nil, err
 	}
+	// Pin the process, not the number (SEC-2): while the pidfd is open the
+	// kernel does not hand pid to another process, and the identity read
+	// below (start time, then a liveness check through the pidfd) shows
+	// that every /proc/<pid> file read between them described one process.
+	// The Engine's second inspect, which can lag the kernel, is no longer
+	// the only guard.
+	pfd, err := pidfdOpen(pid, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) {
+			err = fmt.Errorf("%w (the shadow test pins the container's main process by pidfd: Linux 5.3 or later)", err)
+		}
+		return fail(fmt.Errorf("the main process %d of container %s cannot be pinned: %v; nothing was tested", pid,
+			name, err))
+	}
+	defer func() { _ = unix.Close(pfd) }()
+	startTime, err := statStartTime(pid)
+	if err != nil {
+		return fail(fmt.Errorf("the start time of container %s's main process %d: %v; nothing was tested", name, pid,
+			err))
+	}
 	for _, ns := range []string{"mnt", "net", "uts", "ipc", "pid"} {
 		f, err := os.OpenFile(fmt.Sprintf("/proc/%d/ns/%s", pid, ns), os.O_RDONLY|syscall.O_CLOEXEC, 0)
 		if err != nil {
@@ -888,6 +928,14 @@ func (s dockerShadow) prepare(ctx context.Context) (dockerShadowInput, []*os.Fil
 			err))
 	}
 	d.Cgroups = lines
+	if err := unix.PidfdSendSignal(pfd, 0, nil, 0); err != nil {
+		return fail(fmt.Errorf("the main process %d of container %s exited while the shadow test was being "+
+			"prepared: %v; nothing was tested", pid, name, err))
+	}
+	if now, err := statStartTime(pid); err != nil || now != startTime {
+		return fail(fmt.Errorf("process %d is not the one the shadow test pinned (start time %q, then %q, %v): "+
+			"the container's main process exited and its PID was reused; nothing was tested", pid, startTime, now, err))
+	}
 	again, err := s.t.Inspect(ctx)
 	if err != nil {
 		return fail(fmt.Errorf("container %s could not be inspected again for the shadow test: %v; nothing was "+
