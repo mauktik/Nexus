@@ -2243,16 +2243,45 @@ func TestSpikeProbeJoinMatchesShipped(t *testing.T) {
 // ships
 // Owner WI 2.3. Type: unit. Requirements: ASM-6, NFR-4 (F5).
 func TestSpikeProbeKillMatchesShipped(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-119 (WI 2.3)")
-
-	// Setup: Both files, parsed with `go/parser` (portable: no build of either is needed).
-	// Steps:
-	//   1. List, in source order, the `unix.*` calls and the `/proc` path reads of the probe's kill
-	//     function and of the shipped kill.
-	// Expected:
-	//   - The two ordered lists are equal: `PidfdOpen`, then the identity reads (`ns/pid`, `exe`,
-	//     `cmdline`), then `PidfdSendSignal(…, SIGKILL)`.
-	//   - The probe's doc comment says the sequence must stay identical to `dockerexec_linux.go`.
+	// Since D-15 the shipped kill is two files (N-25): dockerexec_linux.go's
+	// killExec passes SIGKILL and its identity check to pidfd_linux.go's
+	// pidfdSignal, which opens, checks and sends. The parse helpers are in
+	// dockerexec_test.go.
+	read := func(p string) []byte {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	probe := read(filepath.Join(spikeDir(t), "probe", "main.go"))
+	execSrc, pidfdSrc := read("dockerexec_linux.go"), read("pidfd_linux.go")
+	probeSeq, doc, err := pidfdKillSequence(probe)
+	if err != nil {
+		t.Fatalf("probe/main.go: %v", err)
+	}
+	shipped, err := shippedKillSequence(execSrc, pidfdSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(shipped, killSequenceWant) {
+		t.Errorf("the shipped kill is %q; want %q", shipped, killSequenceWant)
+	}
+	if !slices.Equal(probeSeq, shipped) {
+		t.Errorf("the probe's pidfdKill is %q; the shipped kill is %q", probeSeq, shipped)
+	}
+	if !strings.Contains(strings.Join(strings.Fields(doc), " "), "must stay identical to dockerexec_linux.go") {
+		t.Errorf("the probe's pidfdKill doc comment does not say it must stay identical to dockerexec_linux.go:\n%s",
+			doc)
+	}
+	// Negative control: a pidfdSignal that sends before its check is caught.
+	planted, err := shippedKillSequence(execSrc, plantSendFirst(t, pidfdSrc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Equal(planted, killSequenceWant) {
+		t.Errorf("a pidfdSignal that sends before same parses as %q, the expected order", planted)
+	}
 }
 
 // nginx-docker-runtime TC-125: The spike probe's D-13 sequences are the ones the shipped shadow

@@ -213,16 +213,26 @@ type versionCache struct {
 	retryAt time.Time // For a failed run: when to try the same binary again
 }
 
-// version returns the version of the nginx at path, or "" when it cannot be
-// read within timeout, or within three quarters of ctx's remaining time if
-// that is shorter. A failure is remembered (for versionRetry) only when the
-// full timeout applied, so a run cut short by a tight caller is retried.
+// get returns the version of the nginx at path, or "" when it cannot be
+// read within timeout (getWith), keyed by the binary's os.Stat.
 func (c *versionCache) get(ctx context.Context, path string, timeout time.Duration) string {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return ""
 	}
-	key := binaryKey{path: path, size: fi.Size(), mtime: fi.ModTime()}
+	return c.getWith(ctx, binaryKey{path: path, size: fi.Size(), mtime: fi.ModTime()}, timeout,
+		nginxBin{path: path}.Version)
+}
+
+// getWith returns the version of the binary key names, from the cache or
+// by run, or "" when it cannot be read within timeout, or within three
+// quarters of ctx's remaining time if that is shorter. A failure is
+// remembered (for versionRetry) only when the full timeout applied, so a
+// run cut short by a tight caller is retried. The host keys by os.Stat and
+// runs nginxBin.Version; docker mode keys by the container's stat of
+// container.nginx and runs execTester.Version.
+func (c *versionCache) getWith(ctx context.Context, key binaryKey, timeout time.Duration,
+	run func(context.Context, time.Duration) (string, error)) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.have && c.key == key && (c.version != "" || time.Now().Before(c.retryAt)) {
@@ -234,7 +244,7 @@ func (c *versionCache) get(ctx context.Context, path string, timeout time.Durati
 		// at a second must still answer, with an empty version.
 		bound = min(bound, time.Until(dl)*3/4)
 	}
-	v, err := nginxBin{path: path}.Version(ctx, bound)
+	v, err := run(ctx, bound)
 	switch {
 	case err == nil:
 		c.key, c.have, c.version, c.retryAt = key, true, v, time.Time{}
