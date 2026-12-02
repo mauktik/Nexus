@@ -686,13 +686,16 @@ func dockerShadowCopy(dir string, in shadowInput) (ctrProcDev uint64, err error)
 	if err != nil {
 		return 0, fmt.Errorf("mounting the setup procfs: %w", err)
 	}
-	if err := unix.Mount("tmpfs", fdPath(inc), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV,
-		fmt.Sprintf("size=%d,mode=0700", in.SizeBytes)); err != nil {
-		return 0, fmt.Errorf("mount the shadow tmpfs on the container's includeDir %s: %w", d.ContainerIncludeDir, err)
-	}
-	shadow, err := shadowOpenDir(unix.AT_FDCWD, d.ContainerIncludeDir, false)
+	// The tmpfs is made detached and attached to inc by descriptor, and
+	// the shadow descriptor is the mount's own root. No path is resolved
+	// again after the setup procfs is mounted: a path walk then goes through
+	// container-controlled directories under a procfs that shows the
+	// host's processes (a swapped ancestor of the includeDir could lead
+	// /proc/<pid>/root into the host), while the child still holds every
+	// capability.
+	shadow, err := mountShadowTmpfs(inc, in.SizeBytes)
 	if err != nil {
-		return 0, fmt.Errorf("open the shadow tmpfs: %w", err)
+		return 0, fmt.Errorf("the shadow tmpfs on the container's includeDir %s: %w", d.ContainerIncludeDir, err)
 	}
 	defer unix.Close(shadow)
 	var sfs unix.Statfs_t
@@ -702,6 +705,13 @@ func dockerShadowCopy(dir string, in shadowInput) (ctrProcDev uint64, err error)
 	if sfs.Type != unix.TMPFS_MAGIC {
 		return 0, fmt.Errorf("the container's includeDir %s is not the shadow tmpfs after its mount (magic 0x%x)",
 			d.ContainerIncludeDir, sfs.Type)
+	}
+	var shSt unix.Stat_t
+	if err := unix.Fstat(shadow, &shSt); err != nil {
+		return 0, fmt.Errorf("the shadow tmpfs: %w", err)
+	}
+	if shSt.Dev == incSt.Dev {
+		return 0, fmt.Errorf("the shadow tmpfs is on the includeDir's device %d", incSt.Dev)
 	}
 	if err := unix.Fchown(shadow, int(incSt.Uid), int(incSt.Gid)); err != nil {
 		return 0, fmt.Errorf("the shadow's owner: %w", err)
@@ -716,6 +726,48 @@ func dockerShadowCopy(dir string, in shadowInput) (ctrProcDev uint64, err error)
 		return 0, shadowFull(err, in)
 	}
 	return ctrProcDev, nil
+}
+
+// mountShadowTmpfs mounts a fresh tmpfs of size bytes over the directory inc
+// with the new mount API (Linux 5.2 or later), so that no path names the
+// mountpoint or the new mount: fsopen/fsmount make the tmpfs detached,
+// move_mount attaches it to the directory inc is open on, and the returned
+// descriptor is the tmpfs's root. A kernel without the API refuses (ENOSYS),
+// it does not fall back to mount(2) on a path.
+func mountShadowTmpfs(inc int, size int64) (shadow int, err error) {
+	fsfd, err := unix.Fsopen("tmpfs", unix.FSOPEN_CLOEXEC)
+	if errors.Is(err, unix.ENOSYS) {
+		return -1, fmt.Errorf("fsopen: %w (the shadow test needs the new mount API, Linux 5.2 or later; it never "+
+			"mounts by path)", err)
+	}
+	if err != nil {
+		return -1, fmt.Errorf("fsopen: %w", err)
+	}
+	defer unix.Close(fsfd)
+	if err := unix.FsconfigSetString(fsfd, "size", strconv.FormatInt(size, 10)); err != nil {
+		return -1, fmt.Errorf("fsconfig size: %w", err)
+	}
+	if err := unix.FsconfigSetString(fsfd, "mode", "0700"); err != nil {
+		return -1, fmt.Errorf("fsconfig mode: %w", err)
+	}
+	if err := unix.FsconfigCreate(fsfd); err != nil {
+		return -1, fmt.Errorf("fsconfig create: %w", err)
+	}
+	mfd, err := unix.Fsmount(fsfd, unix.FSMOUNT_CLOEXEC, unix.MOUNT_ATTR_NOSUID|unix.MOUNT_ATTR_NODEV)
+	if err != nil {
+		return -1, fmt.Errorf("fsmount: %w", err)
+	}
+	defer unix.Close(mfd)
+	if err := unix.MoveMount(mfd, "", inc, "", unix.MOVE_MOUNT_F_EMPTY_PATH|unix.MOVE_MOUNT_T_EMPTY_PATH); err != nil {
+		return -1, fmt.Errorf("move_mount: %w", err)
+	}
+	// fsmount's descriptor is O_PATH, which fchown and fchmod refuse; "."
+	// of that descriptor is the same root, opened for use, with no walk.
+	shadow, err = shadowOpenDir(mfd, ".", false)
+	if err != nil {
+		return -1, fmt.Errorf("open the shadow tmpfs: %w", err)
+	}
+	return shadow, nil
 }
 
 // ---- The helper's side (Data Flow 6 steps 1 to 3) ----

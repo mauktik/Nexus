@@ -35,7 +35,9 @@ potentially root-equivalent.
   its main process. See [Running nginx in Docker](#running-nginx-in-docker).
 - (docker) Linux 5.3 or later, for `pidfd_open`: a reload, and an enable,
   disable or write that reloads, sends nginx's `SIGHUP` only by pidfd. See
-  [Reload with `runtime: docker`](#reload-with-runtime-docker).
+  [Reload with `runtime: docker`](#reload-with-runtime-docker). The
+  shadow test also needs the new mount API (Linux 5.2 or later) and
+  refuses without it; see [Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
 - (both) The include directory, a real directory and not a symlink to one, owned
   by root and not writable by its group or by others. Whoever can change it
   can swap what the root helper checked for something else, so a directory
@@ -395,6 +397,16 @@ container's own processes read:
 4. It copies the include directory's top level to a tmpfs, as the host
    test does (with the same 64 MiB limit), places the candidate under the
    site's enabled name, and mounts the copy over `container.includeDir`.
+   The tmpfs is created detached and attached to the directory the child
+   already opened and checked (`fsopen`, `fsmount` and `move_mount`), and
+   every later step works on descriptors. No path in the container's
+   filesystem is looked up again after the child holds host-root
+   credentials, so a container that renames the directories above
+   `container.includeDir` while the test runs, or swaps one for a symlink,
+   cannot redirect where the child writes. Linux 5.2 or later has the
+   mount calls; on an older kernel the test fails with
+   `dependency-unavailable`, nothing tested, and does not fall back to
+   mounting by path. (Docker mode already needs Linux 5.3 for the reload.)
 5. It enters the container's cgroup, then starts `nginx -t` (the binary at
    `container.nginx`, with the environment
    `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `LC_ALL=C`) as its own child.

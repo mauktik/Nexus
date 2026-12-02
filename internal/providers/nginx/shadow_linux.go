@@ -688,17 +688,20 @@ func bindSubdir(inc, shadow int, name string, st unix.Stat_t) error {
 	if err := unix.Mkdirat(shadow, name, 0o700); err != nil {
 		return err
 	}
-	if err := unix.Fchownat(shadow, name, int(st.Uid), int(st.Gid), unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return err
-	}
-	if err := unix.Fchmodat(shadow, name, st.Mode&0o7777, 0); err != nil {
-		return err
-	}
-	dst, err := shadowOpenDir(shadow, name, true)
+	// The owner and mode go by the descriptor of the directory just made,
+	// opened without following a symlink: fchmodat follows one, and a name
+	// can be swapped for a link between the mkdir and the chmod.
+	dst, err := shadowOpenDir(shadow, name, false)
 	if err != nil {
 		return err
 	}
 	defer unix.Close(dst)
+	if err := unix.Fchown(dst, int(st.Uid), int(st.Gid)); err != nil {
+		return err
+	}
+	if err := unix.Fchmod(dst, st.Mode&0o7777); err != nil {
+		return err
+	}
 	if err := unix.Mount(fdPath(src), fdPath(dst), "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 		return fmt.Errorf("bind-mount the subdirectory: %w", err)
 	}

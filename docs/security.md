@@ -315,6 +315,19 @@ are item 1's seccomp gap and item 6's sight of a candidate that might
 never be applied. It cannot signal host processes, use host IPC or
 keyrings, open host block devices, or escape its limits.
 
+The child holds host-root credentials until it narrows them, and the
+container owns the filesystem it walks. So after it opens
+`container.includeDir` and checks it is the host's directory, it looks up
+no path in the container again: the copy's tmpfs is mounted detached and
+attached to that open directory by descriptor (`fsopen`, `fsmount`,
+`move_mount`), and the copy's owner, mode and files, and the bind mounts of
+its subdirectories, go through descriptors, never `chmod` or `chown` by
+name. A container root that renames a directory above
+`container.includeDir` or swaps it for a symlink (for example through
+`/proc/<pid>/root`, which the child's setup procfs resolves in the host's
+PID view) therefore changes nothing on the host. Without the new mount
+API (Linux before 5.2) the test refuses rather than mount by path.
+
 With the host runtime the shadow test is unchanged: it runs the host's own
 nginx at `/usr/sbin/nginx`, in a private mount namespace on the host.
 
