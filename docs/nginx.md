@@ -595,6 +595,9 @@ What works in docker mode:
 - Enable and disable (`nexus nginxsite start` and `stop`), and writes to an enabled site (`add` and `update`): tested with `nginx -t` inside the running container, reloaded and verified, and rolled back on a failed test or reload, as on the host.
 - `whatIf` and writes to a disabled site: a shadow test inside the running container; see [Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
 
+The live check of all of this on a real Docker host, and its record, are
+in [verification/nginx-docker-live.md](verification/nginx-docker-live.md).
+
 ### Docker settings
 
 | Key | Default | With `runtime: docker` |

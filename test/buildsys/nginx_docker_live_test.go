@@ -15,6 +15,7 @@
 package buildsys
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io/fs"
 	"net"
@@ -430,8 +431,6 @@ func TestNginxDockerDocsPart3(t *testing.T) {
 // nginx-docker-runtime TC-99: The live gate script lints as POSIX sh and carries no sensitive data
 // Owner WI 6.2. Type: unit. Requirements: NFR-5, CON-1, CON-7.
 func TestNginxDockerCheckScriptLints(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-99 (WI 6.2)")
-
 	root := repoRoot(t)
 	path := filepath.Join(root, nginxDockerCheck)
 	b, err := os.ReadFile(path)
@@ -498,34 +497,233 @@ func TestNginxDockerCheckScriptLints(t *testing.T) {
 // nginx-docker-runtime TC-100: The live script without --yes only plans, and changes nothing
 // Owner WI 6.2. Type: integration. Requirements: NFR-5.
 func TestNginxDockerCheckPlanOnly(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-100 (WI 6.2)")
+	root := repoRoot(t)
+	sh := ndShims(t)
+	// No NEXUS_TOKEN and no flags: the plan only.
+	env := append(envWithout("NEXUS_TOKEN", "NEXUS_URL", "NEXUS_HOST", "NGINX_DOCKER_CHECK_TOKEN_FD"),
+		"PATH="+sh.dir+":/usr/bin:/bin", "NGINX_DOCKER_CHECK_STATE="+sh.state)
+	out, code := run(t, sh.work, env, "sh", filepath.Join(root, nginxDockerCheck))
+	t.Logf("sh %s: exit %d\n%s", nginxDockerCheck, code, out)
+	if code != 0 {
+		t.Errorf("the plan-only run exited %d, want 0", code)
+	}
+	if !strings.Contains(out, "== Plan") || !strings.Contains(out, "nothing was changed") {
+		t.Errorf("the plan-only run did not print the plan and say nothing was changed")
+	}
+	calls := sh.calls(t)
+	if !strings.Contains(calls, "docker ") {
+		t.Errorf("the plan-only run made no read-only docker call, so the scan below proves nothing:\n%s", calls)
+	}
+	for _, p := range ndMutatingCalls(calls) {
+		t.Errorf("the plan-only run made a changing call: %s", p)
+	}
+}
 
-	// Setup: A PATH directory in t.TempDir() of shims (nexus, docker, ssh, curl, sha256sum), each a
-	//   #!/bin/sh script appending "$0 $*" to <tmp>/calls.log and printing canned read-only output
-	//   (docker inspect -> "running 4242", nexus capability get -> available JSON).
-	// Steps:
-	//   1. run(t, root, env with PATH=<shims>:/usr/bin:/bin, "sh", nginxDockerCheck).
-	// Expected:
-	//   - Exit 0, and the output contains the plan.
-	//   - calls.log has no `nexus nginx start|stop|restart|reload`, no `nexus nginxsite
-	//     add|update|start|stop`, no `docker exec` other than `cat` and `ls`, and no
-	//     `docker stop|start|restart|update`.
+// ndMutatingCalls returns every line of a shim call log that changes nginx,
+// a site or the container (TC-100).
+func ndMutatingCalls(calls string) []string {
+	nexusRE := regexp.MustCompile(`^nexus .*\b(nginx (start|stop|restart|reload)|nginxsite (add|update|start|stop))\b`)
+	dockerRE := regexp.MustCompile(`^docker (stop|start|restart|update|kill|rm|run|create|pause|unpause)\b`)
+	var bad []string
+	for _, l := range strings.Split(calls, "\n") {
+		f := strings.Fields(l)
+		switch {
+		case nexusRE.MatchString(l), dockerRE.MatchString(l):
+			bad = append(bad, l)
+		case len(f) >= 2 && f[0] == "docker" && f[1] == "exec":
+			// docker exec CONTAINER CMD ...: only cat and ls read.
+			if len(f) < 4 || (f[3] != "cat" && f[3] != "ls") {
+				bad = append(bad, l)
+			}
+		}
+	}
+	return bad
+}
+
+// ndShim is a PATH directory of shims for the live script: each appends
+// its name and argv to calls.log, dumps its environment to env.<name>.<pid>,
+// and answers with canned output, as an official nginx container managed by
+// nexusd with runtime: docker would. Every value is a placeholder.
+type ndShim struct {
+	dir, work, log string
+	// state is the script's state directory (NGINX_DOCKER_CHECK_STATE),
+	// so a run never touches /var/lib.
+	state string
+	// sum is what the sha256sum shim prints for every input, so the
+	// installed binary's sum; the run passes it as --release-sha256.
+	sum string
+}
+
+func (s ndShim) calls(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(s.log)
+	if err != nil {
+		t.Fatalf("read the shim call log: %v", err)
+	}
+	return string(b)
+}
+
+func ndShims(t *testing.T) ndShim {
+	t.Helper()
+	tmp := t.TempDir()
+	s := ndShim{dir: filepath.Join(tmp, "bin"), work: filepath.Join(tmp, "work"), log: filepath.Join(tmp, "calls.log"),
+		state: filepath.Join(tmp, "state"), sum: strings.Repeat("b2", 32)}
+	// The bind source and the include directory, on "the host": a temporary
+	// directory, so the script's ls, sha256sum and rm act there only.
+	srv := filepath.Join(tmp, "srv")
+	inc := filepath.Join(srv, "conf.d")
+	for _, d := range []string{s.dir, s.work, inc} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.ContainsAny(tmp, "'\"\\ ") {
+		t.Skipf("the temporary directory %q holds a character the shims cannot quote", tmp)
+	}
+	// The nexus shim hashes what host add reads on stdin with a real hasher,
+	// found before the shims shadow sha256sum.
+	hasher := ""
+	if p, err := exec.LookPath("sha256sum"); err == nil {
+		hasher = p
+	} else if p, err := exec.LookPath("shasum"); err == nil {
+		hasher = p + " -a 256"
+	} else {
+		t.Skip("neither sha256sum nor shasum is on PATH")
+	}
+	const opID = "0f0f0f0f-1111-2222-3333-444455556666"
+	commit := strings.Repeat("a1", 20)
+	digest := "nginx@sha256:" + strings.Repeat("c3", 32)
+	// The CLI's JSON, keys sorted as it prints them.
+	nginxGet := `{"host":"nginx-check","id":"/providers/nginx/service/nginx","name":"nginx","properties":` +
+		`{"disabledSuffix":".disabled","includeDir":"` + inc + `","includeSuffix":".conf","initSystem":"docker",` +
+		`"mainPid":4242,"service":"nginx","state":"running","version":"1.30.8"},"type":"service"}`
+	caps := `{"apiVersion":"v1","host":"nginx-check","id":"h","initSystem":"systemd","providers":[` +
+		`{"actions":["update"],"details":{"initSystem":"systemd"},"name":"host","resourceTypes":["host"],"status":"enabled"},` +
+		`{"actions":["reload"],"details":{"includeDir":"` + inc + `","initSystem":"docker","service":"nginx"},` +
+		`"name":"nginx","resourceTypes":["service","sites"],"status":"enabled"}],"version":"v0.2.0-rc1"}`
+	shims := map[string]string{
+		// A site write lands in the include directory, as nexusd's would
+		// (without its test and rollback), so the readbacks find a file.
+		"nexus": `case "$*" in
+*"host add"*) tok=$(cat); printf '%s' "$tok" | ` + hasher + ` | cut -d' ' -f1 >"$D/hostadd.sha"; echo added ;;
+*--version*) echo "nexus v0.2.0-rc1" ;;
+*"nexusd get"*) echo '{"host":"nginx-check","id":"/providers/nexusd/daemons/nexusd","name":"nexusd","properties":{"configPath":"/etc/nexus/nexusd.yaml","executablePath":"/usr/local/bin/nexusd","previous":{"path":"","present":false,"version":""},"startedAt":"2026-12-02T00:00:00Z","version":"v0.2.0-rc1"},"type":"daemons"}' ;;
+*"capability get"*) echo '` + caps + `' ;;
+*"nginx get"*) echo '` + nginxGet + `' ;;
+*nginxsite*--no-wait*)
+	wi= verb= name= c=
+	while [ $# -gt 0 ]; do
+		case $1 in
+		nginxsite) verb=$2 name=$3; shift 2 ;;
+		--content) c=$2; shift ;;
+		--what-if) wi=1 ;;
+		esac
+		shift
+	done
+	f='` + inc + `'/$name.conf
+	if [ -z "$wi" ]; then
+		case $verb in
+		add | update) if [ -e "$f.disabled" ]; then printf '%s' "$c" >"$f.disabled"; else printf '%s' "$c" >"$f"; fi ;;
+		stop) mv "$f" "$f.disabled" ;;
+		start) mv "$f.disabled" "$f" ;;
+		esac
+	fi
+	echo '{"id":"` + opID + `","status":"Queued"}' ;;
+*--no-wait*) echo '{"id":"` + opID + `","status":"Queued"}' ;;
+*"operation get"*--filter*) ;;
+*"operation get"*) echo '{"id":"` + opID + `","status":"Succeeded","result":{"whatIf":true,"valid":true}}' ;;
+esac`,
+		// curl in the container answers with the enabled site's marker.
+		"docker": `case "$*" in
+version*) echo 27.3.1 ;;
+"inspect -f {{.Image}} nginx") echo sha256:` + strings.Repeat("d4", 32) + ` ;;
+"image inspect"*) echo ` + digest + ` ;;
+*"inspect -f {{range .Mounts}}"*) echo "bind ` + srv + ` /etc/nginx" ;;
+*"inspect -f {{json .Mounts}}"*) echo '[{"Type":"bind","Source":"` + srv + `","Destination":"/etc/nginx"}]' ;;
+*"inspect -f {{.State.Status}}"*) echo "running 4242 2026-12-02T00:00:00.000000000Z 0" ;;
+info*) echo '["name=seccomp,profile=builtin"]' ;;
+"exec nginx curl --version") echo "curl 8.14.1" ;;
+"exec nginx curl "*) for f in '` + inc + `'/nexus-check-*.conf; do [ -f "$f" ] && sed -n 's/.*return 200 "\([^"\\]*\).*/\1/p' "$f"; done ;;
+esac`,
+		"ssh":       `exit 255`,
+		"curl":      `:`,
+		"sha256sum": `last=-; for a in "$@"; do last=$a; done; [ $# -gt 0 ] || cat >/dev/null; echo "` + s.sum + `  $last"`,
+		"id":        `echo 0`,
+		"pidof":     `echo 4242`,
+		"uname":     `echo 6.1.0-18-amd64`,
+		"git":       `case "$*" in *rev-parse*) echo ` + commit + ` ;; *) exit 1 ;; esac`,
+	}
+	for name, body := range shims {
+		text := "#!/bin/sh\nD='" + tmp + "'\necho \"" + name + " $*\" >>\"$D/calls.log\"\nenv >\"$D/env." + name +
+			".$$\"\n" + body + "\n"
+		if err := os.WriteFile(filepath.Join(s.dir, name), []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(s.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 // nginx-docker-runtime TC-101: NEXUS_TOKEN never reaches a child environment or the transcript
 // Owner WI 6.2. Type: integration. Requirements: NFR-5, CON-1.
 func TestNginxDockerCheckTokenHandling(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-101 (WI 6.2)")
-
-	// Setup: TC-100's shims, each also writing `env` to <tmp>/env.<n>. NEXUS_TOKEN is
-	//   nexus-tok-<random>.
-	// Steps:
-	//   1. Run the script with --yes --transcript <tmp>/t.txt against shims that answer each step.
-	// Expected:
-	//   - No env.<n> file contains the token.
-	//   - t.txt does not contain the token.
-	//   - The nexus shim's `host add` call received the token on stdin only (the shim records
-	//     sha256 of its stdin, which equals sha256 of the token).
+	root := repoRoot(t)
+	sh := ndShims(t)
+	tok := "nexus-tok-" + strings.Repeat("5e", 8) + fmt.Sprint(os.Getpid())
+	transcript := filepath.Join(sh.work, "t.txt")
+	// Plain http (set on purpose, as the script allows) needs no
+	// fingerprint read from nexusd on the host.
+	env := append(envWithout("NEXUS_TOKEN", "NEXUS_URL", "NEXUS_HOST", "NGINX_DOCKER_CHECK_TOKEN_FD"),
+		"PATH="+sh.dir+":/usr/bin:/bin", "NEXUS_TOKEN="+tok, "NEXUS_URL=http://127.0.0.1:7443",
+		"NGINX_DOCKER_CHECK_STATE="+sh.state)
+	out, code := run(t, sh.work, env, "sh", filepath.Join(root, nginxDockerCheck), "--yes", "--transcript", transcript,
+		"--release-sha256", sh.sum)
+	t.Logf("sh %s --yes: exit %d\n%s", nginxDockerCheck, code, out)
+	if strings.Contains(out, tok) {
+		t.Errorf("the script's output holds the token")
+	}
+	b, err := os.ReadFile(transcript)
+	if err != nil {
+		t.Fatalf("read the transcript: %v", err)
+	}
+	text := string(b)
+	if strings.Contains(text, tok) {
+		t.Errorf("the transcript holds the token")
+	}
+	// The run went past step 0 to the verdict writer, so every step's
+	// children were started.
+	// Item 1 reads only shim answers that agree, so it passes: the
+	// capability and nexusd answers are parsed in the CLI's own key order.
+	for _, want := range []string{"## Run identity", "RESULT item-1: PASS", "NFR-5 item 6", "== Cleanup"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the transcript has no %q: the shim run did not reach every step", want)
+		}
+	}
+	dumps, err := filepath.Glob(filepath.Join(filepath.Dir(sh.log), "env.*"))
+	if err != nil || len(dumps) == 0 {
+		t.Fatalf("no shim environment dump (%v)", err)
+	}
+	for _, d := range dumps {
+		b, err := os.ReadFile(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), tok) {
+			t.Errorf("%s: a child's environment holds the token", filepath.Base(d))
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(filepath.Dir(sh.log), "hostadd.sha"))
+	if err != nil {
+		t.Fatalf("nexus host add was not called with the token on stdin: %v", err)
+	}
+	if want := fmt.Sprintf("%x", sha256.Sum256([]byte(tok))); strings.TrimSpace(string(got)) != want {
+		t.Errorf("nexus host add read sha256 %s on stdin, want the token's %s", strings.TrimSpace(string(got)), want)
+	}
+	if regexp.MustCompile(`(?m)^nexus .*` + regexp.QuoteMeta(tok)).MatchString(sh.calls(t)) {
+		t.Errorf("the token is in a nexus argv")
+	}
 }
 
 // ndIdentityLabels are the "Run identity" lines of the live page
@@ -669,8 +867,6 @@ func ndGoodLivePage() string {
 // unless the evidence is bound to the shipped binary and every verdict passes
 // Owner WI 6.2. Type: unit. Requirements: NFR-5, CON-1, FR-16.
 func TestNginxDockerLiveDoc(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-102 (WI 6.2)")
-
 	// Step 1 and 2: the gate rejects each defect and accepts the good page.
 	good := ndGoodLivePage()
 	if p := ndLivePageProblems(good); len(p) != 0 {
@@ -708,6 +904,19 @@ func TestNginxDockerLiveDoc(t *testing.T) {
 		}
 	}
 	requireAll(t, nginxDockerLiveDoc+" known-before-run", section(doc, "Known before the run"), "A-3", "A-7", "ASM-1")
+	// Each item's expected text is the one the script's verdict writer
+	// compares with, so a filled page and a transcript agree.
+	script := readDoc(t, nginxDockerCheck)
+	for i := 1; i <= ndNFR5Items; i++ {
+		m := regexp.MustCompile(fmt.Sprintf(`(?m)^EXP%d='([^']*)'$`, i)).FindStringSubmatch(script)
+		if m == nil {
+			t.Errorf("%s has no EXP%d='...' line", nginxDockerCheck, i)
+			continue
+		}
+		if got, _ := ndField(section(doc, fmt.Sprintf("NFR-5 item %d", i)), "expected"); got != m[1] {
+			t.Errorf("%s NFR-5 item %d expected %q, but the script compares with %q", nginxDockerLiveDoc, i, got, m[1])
+		}
+	}
 	if m := ndStatusRE.FindStringSubmatch(doc); m != nil && m[1] == "passed" {
 		v, _ := ndField(section(doc, "Run identity"), "nexusd version")
 		c, _ := ndField(section(doc, "Run identity"), "nexusd commit")
@@ -726,8 +935,6 @@ func TestNginxDockerLiveDoc(t *testing.T) {
 // nginx-docker-runtime TC-103: Every new file carries the SPDX header and Linux-only files are paired
 // Owner WI 6.2. Type: unit. Requirements: CON-7.
 func TestNginxDockerFilesFollowConventions(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-103 (WI 6.2)")
-
 	root := repoRoot(t)
 	const goHead = "// SPDX-FileCopyrightText: 2026 Mauktik Gandhi\n// SPDX-License-Identifier: Apache-2.0\n"
 	var files []string
@@ -754,6 +961,12 @@ func TestNginxDockerFilesFollowConventions(t *testing.T) {
 		if !strings.HasPrefix(string(b), goHead) {
 			t.Errorf("%s does not start with the SPDX header (CON-7)", f)
 		}
+	}
+	const shHead = "#!/bin/sh\n# SPDX-FileCopyrightText: 2026 Mauktik Gandhi\n# SPDX-License-Identifier: Apache-2.0\n"
+	if b, err := os.ReadFile(filepath.Join(root, nginxDockerCheck)); err != nil {
+		t.Errorf("read %s: %v", nginxDockerCheck, err)
+	} else if !strings.HasPrefix(string(b), shHead) {
+		t.Errorf("%s does not start with #!/bin/sh and the SPDX header (CON-7)", nginxDockerCheck)
 	}
 	if _, err := os.Stat(filepath.Join(root, "internal/providers/nginx/dockerexec_other.go")); err != nil {
 		t.Errorf("dockerexec_linux.go has no dockerexec_other.go: %v", err)
