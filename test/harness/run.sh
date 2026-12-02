@@ -912,8 +912,11 @@ if [ -n "$PIHOLE" ]; then
 		"NEXUS_HARNESS_EXPECT_FAIL=${NEXUS_HARNESS_EXPECT_FAIL:-}" \
 		/harness/integration.test "${args[@]}" 2>&1 | tee "$LOGS/test.log"
 else
+	# NEXUS_REQUIRE_DOCKER_NGINX=1: the nginx docker-runtime suite
+	# (nginx_docker_test.go, nginx-docker-runtime WI 6.1) fails rather than
+	# skips when the nested Engine or the nginx image pull is unavailable.
 	docker exec -w /harness -e NEXUS_HARNESS=1 -e "NEXUS_HARNESS_ARCH=$goarch" \
-		-e "NEXUS_HARNESS_EXPECT_FAIL=${NEXUS_HARNESS_EXPECT_FAIL:-}" \
+		-e "NEXUS_HARNESS_EXPECT_FAIL=${NEXUS_HARNESS_EXPECT_FAIL:-}" -e NEXUS_REQUIRE_DOCKER_NGINX=1 \
 		"$container" /harness/integration.test "${args[@]}" 2>&1 | tee "$LOGS/test.log"
 fi
 status=${PIPESTATUS[0]}

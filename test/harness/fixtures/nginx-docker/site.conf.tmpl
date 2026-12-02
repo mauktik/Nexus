@@ -1,0 +1,10 @@
+# nginx-docker-runtime T1 test site (test/integration/nginx_docker_test.go
+# renders @PORT@ and @MARKER@): curl on the container's address and the port
+# shows exactly which content nginx serves.
+server {
+	listen @PORT@;
+	location / {
+		default_type text/plain;
+		return 200 "@MARKER@\n";
+	}
+}
