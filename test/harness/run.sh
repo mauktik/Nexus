@@ -875,7 +875,7 @@ run_nginx_linux() {
 	docker exec -w /harness/parity/nginx "$container" setpriv --reuid=nexusparity --regid=nexusparity \
 		--clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 		HOME=/harness-tmp/nexusparity TMPDIR=/harness-tmp/nexusparity NEXUS_TEST_SUPERVISOR=/usr/local/bin/nexusd \
-		NEXUS_TEST_FAKENGINX=/harness/parity/nginx/fakenginx \
+		NEXUS_TEST_FAKENGINX=/harness/parity/nginx/fakenginx NEXUS_NGINX_JOIN_REQUIRED=1 \
 		/harness/parity/nginx/nginx.test -test.v -test.count=1 -test.timeout=20m -test.run "^($cases)\$" \
 		>"$LOGS/nginx-linux.log" 2>&1
 	rc=$?

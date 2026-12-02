@@ -387,6 +387,8 @@ var nginxLinuxCases = []string{
 	"TestShadowFilterRules", "TestForkExecUnderShadowFilter", "TestDockerShadowReplaced",
 	"TestDockerShadowAppArmorStaged", "TestDockerShadowSELinuxRefused", "TestReadShadowInputDocker",
 	"TestShadowInputDockerKeySet",
+	// CR-12: containerCgroups' mount-root boundary and the mountinfo unescape.
+	"TestContainerCgroupsBoundary", "TestUnescape",
 	// The shadow selection's Linux branch (its helper.go source half needs
 	// run.sh's copy).
 	"TestDockerShadowSelection",
@@ -398,8 +400,9 @@ var nginxLinuxCases = []string{
 // find: TestDockerShadowSelection skips without helper.go beside the test
 // binary, and its Linux branch is selected by runtime.GOOS.
 var (
-	nginxLinuxSources = append(slices.Clone(nginxRootSources), "pidfd_linux_test.go", "shadowseccomp_linux_test.go")
-	nginxLinuxExtra   = []string{"TestDockerShadowSelection"}
+	nginxLinuxSources = append(slices.Clone(nginxRootSources), "pidfd_linux_test.go", "shadowseccomp_linux_test.go",
+		"reviewfix_linux_test.go")
+	nginxLinuxExtra = []string{"TestDockerShadowSelection"}
 )
 
 // testBodies maps each Test function of src to its body, up to the next

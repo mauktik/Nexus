@@ -84,6 +84,10 @@ func TestMain(m *testing.M) {
 	if os.Getenv(joinSleepEnv) == "1" {
 		os.Exit(joinSleepMain())
 	}
+	if os.Getenv(execStandInEnv) == "1" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
 	// The main thread is kept for the main goroutine, so no test's locked
 	// goroutine can run on it. Go ends a thread whose goroutine exits
 	// locked, except the main thread, which it parks forever (runtime/proc.go

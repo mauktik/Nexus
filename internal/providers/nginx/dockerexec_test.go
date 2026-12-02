@@ -609,6 +609,10 @@ func TestExecTimeoutKill(t *testing.T) {
 	waitNoFakeProcesses(t, bin)
 }
 
+// execStandInEnv makes a run of the test binary TC-36's nginx stand-in: it
+// blocks on stdin until EOF, whatever its arguments.
+const execStandInEnv = "NEXUS_EXEC_STANDIN"
+
 // nginx-docker-runtime TC-36: The Linux pidfd kill signals only a process that is provably the
 // exec
 // Owner WI 2.3. Type: integration. Requirements: FR-6, ASM-6, A-9, A-31.
@@ -616,11 +620,14 @@ func TestExecPidfdKillIdentity(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the pidfd kill reads Linux /proc and needs pidfd_open: it runs on T0-linux")
 	}
-	// cat stands in for sleep: it accepts -t and -v and blocks on its open
-	// stdin, where sleep would refuse either flag and exit.
-	catPath, err := exec.LookPath("cat")
+	// The test binary stands in for nginx: with execStandInEnv it ignores its
+	// arguments (-t, -v) and blocks on its open stdin until EOF. A copy of
+	// the host's cat would not do: on Ubuntu 26.04 cat is a multicall
+	// coreutils binary that dispatches on argv[0] and exits "unknown program
+	// 'nginx'" (the CR-1 gate found it).
+	self, err := os.Executable()
 	if err != nil {
-		t.Skip("no cat on this host")
+		t.Fatal(err)
 	}
 	sleepPath, err := exec.LookPath("sleep")
 	if err != nil {
@@ -631,7 +638,7 @@ func TestExecPidfdKillIdentity(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(nginx), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(catPath)
+	b, err := os.ReadFile(self)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,6 +656,7 @@ func TestExecPidfdKillIdentity(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.Command(name, args...)
+		cmd.Env = append(os.Environ(), execStandInEnv+"=1")
 		cmd.Stdin = r
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
