@@ -14,16 +14,26 @@ valid. The service name and the include directory come only from
 `/etc/nexus/nexusd.yaml`, and the nginx binary is fixed at `/usr/sbin/nginx`;
 none of them comes from a request.
 
+It can also manage nginx run as one standalone Docker container, with
+`runtime: docker`; see [Running nginx in Docker](#running-nginx-in-docker).
+Each requirement and setting below says whether it applies to the host
+runtime, the docker runtime or both.
+
 Read [Security](#security) before giving anyone `nginx:config`: it is
 potentially root-equivalent.
 
 ## Requirements
 
-- nginx from the distribution's package, with its binary at
+- (host) nginx from the distribution's package, with its binary at
   `/usr/sbin/nginx`. The path is fixed; there is no setting for it.
-- The service known to the init system: `nginx.service` on systemd,
+- (host) The service known to the init system: `nginx.service` on systemd,
   `/etc/init.d/nginx` on OpenRC (Alpine).
-- The include directory, a real directory and not a symlink to one, owned
+- (docker) A rootful Docker Engine answering on the Unix socket
+  `providers.docker.socket` (default `/run/docker.sock`), without
+  user-namespace remapping, and an existing container named by
+  `container.name` that bind-mounts the include directory, with nginx as
+  its main process. See [Running nginx in Docker](#running-nginx-in-docker).
+- (both) The include directory, a real directory and not a symlink to one, owned
   by root and not writable by its group or by others. Whoever can change it
   can swap what the root helper checked for something else, so a directory
   such as a deploy user's is reported `unavailable` (reads included), naming
@@ -32,8 +42,8 @@ potentially root-equivalent.
   that was made group-writable or given to another user after nexusd
   started is refused at once (`dependency-unavailable`, nothing changed)
   and not only at the next capability check.
-- Detached operations available on the host, because every change runs
-  as one.
+- (both) Detached operations available on the host, because every change
+  runs as one.
 
 When one of these is missing the provider reports `unavailable` in
 `nexus capability get`, with the reason, and its operations answer
@@ -49,17 +59,26 @@ nginx after `nexusd` started is noticed without a restart.
 
 The `providers.nginx` section of `/etc/nexus/nexusd.yaml`:
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `false` | Turns the provider on |
-| `includeDir` | `""` | The include directory, an absolute path. Empty means the distribution's: `/etc/nginx/http.d` on Alpine, `/etc/nginx/conf.d` on every other distribution, including Debian and Ubuntu |
-| `includeSuffix` | `.conf` | The suffix the include glob matches: a dot, then letters or digits |
-| `disabledSuffix` | `.disabled` | Appended to disable a site: a dot, then letters or digits, and must not end in `includeSuffix` |
-| `service` | `nginx` | The init system's service name |
-| `testTimeout` | `30s` | Bound on one `nginx -t` |
-| `stateTimeout` | `30s` | How long start, stop or restart may take to reach the commanded state |
-| `reloadVerifyTimeout` | `15s` | How long nginx may take to show it loaded a new configuration after a reload |
-| `maxConfigBytes` | `262144` (256 KiB) | The largest site file read or written; at most `limits.maxBodyBytes` (default 1 MiB) |
+| Key | Default | Runtime | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | `false` | both | Turns the provider on |
+| `runtime` | `host` | both | `host`: nginx is the init system's service. `docker`: nginx runs in one container, managed through the Docker Engine |
+| `includeDir` | `""` | both | The include directory, an absolute path on the host. Empty means the distribution's: `/etc/nginx/http.d` on Alpine, `/etc/nginx/conf.d` on every other distribution, including Debian and Ubuntu. Required with `runtime: docker`, where it is the host side of the bind mount |
+| `includeSuffix` | `.conf` | both | The suffix the include glob matches: a dot, then letters or digits |
+| `disabledSuffix` | `.disabled` | both | Appended to disable a site: a dot, then letters or digits, and must not end in `includeSuffix` |
+| `service` | `nginx` | host | The init system's service name. Not used with `runtime: docker`, where the service is the container's name |
+| `testTimeout` | `30s` | both | Bound on one `nginx -t` |
+| `stateTimeout` | `30s` | both | How long start, stop or restart may take to reach the commanded state. With `runtime: docker`, use at least `2s` |
+| `reloadVerifyTimeout` | `15s` | both | How long nginx may take to show it loaded a new configuration after a reload |
+| `maxConfigBytes` | `262144` (256 KiB) | both | The largest site file read or written; at most `limits.maxBodyBytes` (default 1 MiB) |
+| `container.name` | `""` | docker | The nginx container's name or ID. Required with `runtime: docker` |
+| `container.includeDir` | `""` | docker | Where `includeDir` is bind-mounted inside the container: an absolute, clean path. Required with `runtime: docker` |
+| `container.nginx` | `/usr/sbin/nginx` | docker | The nginx binary inside the container: an absolute, clean path |
+
+The `container` keys are read, and checked, only with `runtime: docker`,
+and `service` only with `runtime: host`. With `runtime: docker` the Docker
+Engine's socket is the docker provider's `providers.docker.socket`, read
+whether or not that provider is enabled.
 
 Only the distribution decides the default `includeDir`, not the init
 system: Debian booted with OpenRC still uses `/etc/nginx/conf.d`. The
@@ -436,17 +455,225 @@ the result, and `nexus nginxconfig test`. Then, if needed, restore the file
 by hand as root on the host from `previous/content` with the mode and owner
 in `previous/meta.json`, test with `nginx -t`, and reload.
 
+## Running nginx in Docker
+
+With `runtime: docker` the provider manages nginx running as one
+standalone container on the same host as `nexusd`, through the Docker
+Engine, instead of the init system's service. The site files stay on the
+host, in `includeDir`, and the container sees them through a bind mount:
+listing, reading, renaming and writing them works exactly as on the host.
+Nexus never creates, removes, pulls or recreates the container; you run it
+(for example with `docker run` or Compose) and Nexus acts on it.
+
+What works in docker mode today:
+
+- Status, the site reads, `nexus nginxconfig test`, start, stop and restart.
+- Reload is not yet supported with runtime: docker: `nexus nginx reload` of a running container fails `dependency-unavailable`, and nothing is changed.
+- Changes are not yet supported: `nexus nginxsite start` and `stop` (enable and disable) fail `dependency-unavailable` with nothing renamed, unless the site is already in that state (`changed: false`).
+- Writes to an enabled site (`add` and `update`) are not yet supported, as they need a reload: they fail `dependency-unavailable` and nothing is written.
+- `whatIf` and writes to a disabled site are not yet supported, as they need the shadow test: they fail `dependency-unavailable` and nothing is written.
+
+These refusals say "not yet supported with runtime: docker; nothing was
+changed". The name, `ifMatch` and managed-site checks still run first.
+
+### Docker settings
+
+| Key | Default | With `runtime: docker` |
+| --- | --- | --- |
+| `runtime` | `host` | `docker` |
+| `includeDir` | `""` | Required: the host side of the bind mount, an absolute path. There is no distribution default |
+| `container.name` | `""` | Required: the container's name (an optional leading `/` is ignored) or its ID, 12 to 64 lower-case hex digits |
+| `container.includeDir` | `""` | Required: where `includeDir` appears inside the container, an absolute, clean path |
+| `container.nginx` | `/usr/sbin/nginx` | The nginx binary inside the container, an absolute, clean path. The official image's is the default |
+| `service` | `nginx` | Not used: the service is `container.name` |
+
+`nexusd` reaches the Engine on the Unix socket in
+`providers.docker.socket` (default `/run/docker.sock`), whether or not
+the docker provider is enabled. A TCP or remote Engine is not supported.
+`deploy/nexusd.default.yaml` carries a commented example. A container
+named `nginx` that bind-mounts `/srv/nginx`, holding the whole nginx
+configuration with `nginx.conf`, at `/etc/nginx`:
+
+```sh
+docker run -d --name nginx --restart unless-stopped \
+  -v /srv/nginx:/etc/nginx:ro -p 80:80 nginx
+```
+
+```yaml
+providers:
+  nginx:
+    enabled: true
+    runtime: docker
+    includeDir: /srv/nginx/conf.d          # on the host
+    container:
+      name: nginx
+      includeDir: /etc/nginx/conf.d        # the same directory, in the container
+      # nginx: /usr/sbin/nginx             # the default
+```
+
+`stateTimeout` must be at least `2s` in docker mode: a start or restart
+counts only once nginx has run unrestarted for 1 s (see below), so below
+about 1.25 s even a healthy start cannot be confirmed. No validation rule
+enforces this.
+
+### The bind mount and how coverage is checked
+
+`includeDir` must be the container's `container.includeDir` through a bind
+mount. The capability check finds the container's mount with the longest
+destination that is `container.includeDir` or a parent of it; a mount below
+`container.includeDir` does not count. That mount must be a bind whose host
+source is `includeDir` or a parent of it, with `container.includeDir` at
+the same relative path under its destination. In the example the bind
+`/srv/nginx` -> `/etc/nginx` covers `includeDir: /srv/nginx/conf.d` at
+`container.includeDir: /etc/nginx/conf.d`; a bind of `/srv/nginx/conf.d`
+at `/etc/nginx/conf.d` would too. A read-only bind is accepted: Nexus
+writes on the host side. Paths are compared as written, after cleaning,
+without resolving symlinks. A named volume, a tmpfs or a configuration
+baked into the image is not covered, and the provider reports
+`unavailable`, naming both directories and listing the container's bind
+mounts.
+
+The host `includeDir` must pass the same ownership and mode checks as on
+the host runtime (see [Requirements](#requirements)).
+
+### Capability check
+
+`nexus capability get` reports the provider `available` only when, in
+this order: the Engine answers on the socket; it is neither rootless nor
+running with user-namespace remapping; the container exists, its state is
+one Nexus recognizes (paused is accepted), and its `UsernsMode` is unset
+or `host`; a bind mount covers the include directory; the host
+`includeDir` passes its checks; detached operations can run; and, when the
+container is running, `container.nginx` is an executable regular file in
+it, checked by the Engine without running anything. A stopped container
+skips that last check. Every failure names its reason. Each read and each
+check resolves `container.name` again, so a recreated container is picked
+up without restarting `nexusd`.
+
+### Status
+
+`nexus nginx get` reports the container as the service:
+
+```
+initSystem: docker
+service: nginx
+```
+
+`state` maps the container's Docker state:
+
+| Docker state | `state` |
+| --- | --- |
+| `running` | `running` |
+| `paused`, or running and paused | `unknown` |
+| `created`, or `exited` with code 0 and not OOM-killed | `stopped` |
+| `exited` otherwise, or `dead` | `failed` |
+| `restarting` | `starting` |
+| `removing` | `stopping` |
+
+`since` is the container's start time while it is running or starting,
+and its finish time otherwise. `mainPid` is the container's main process,
+nginx's master, as the host sees it. `version` comes from `nginx -v` run
+in the container, cached for the binary; a stopped container with nothing
+cached reports an empty version.
+
+### Lifecycle on the container
+
+Start, stop and restart act on the container through the Engine; the
+host's init system is never used. An operation fixes the container's ID
+when it first looks at it, and acts on that container only: one removed or
+replaced while the operation waits for its state ends the operation
+`outcome-unknown`.
+
+- **Start** leaves a running container alone (`changed: false`). Otherwise
+  it starts the container without testing first, because `nginx -t` runs
+  only inside a running container: `testOutput` is empty and the
+  operation log says why. It succeeds once nginx has run unrestarted for
+  1 s: two looks at least 1 s apart that find the container running with
+  the same start time and restart count. A healthy start reports success
+  about 1 to 1.25 s after nginx is first seen running. An nginx that exits
+  on an invalid configuration leaves the container `failed`, or
+  restarting under a restart policy, and the operation fails with the
+  container's last log lines: up to 50 in the operation log, and the
+  latest that fit in the detail.
+- **Stop** stops the container. The stop grace, how long nginx has to exit
+  before the Engine kills it, is the container's own `StopTimeout`
+  (Docker's 10 s when unset), capped at three quarters of `stateTimeout`
+  so the kill lands within it: 10 s with the defaults, and 22 s for a
+  `StopTimeout` of 60 with `stateTimeout: 30s`. The grace and its inputs
+  are in the operation log. A container that is already stopped, or has
+  exited and is `failed`, succeeds with `changed: false` and no Engine
+  call.
+- **Restart** of a running container runs `nginx -t` inside it first, so
+  an invalid configuration never takes it down, then restarts it with the
+  same stop grace and the same 1 s rule as start. A container that is not
+  running is started instead, untested, as start does.
+
+### The configuration test in the container
+
+`nginx -t` (and `nginx -v` for the version) run inside the running
+container by Docker Engine exec: the argument list is `container.nginx`
+and `-t`, as user 0, in `/`, with no terminal and no input. The
+environment is reduced to `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and
+`LC_ALL=C`: every other variable the container sets is unset for the
+exec. The exit status comes from the Engine, the output is capped as on
+the host, and the test is bounded by `testTimeout`. In an operation, an
+exec that outlives it is killed only once its process is proven to be that
+exec (its PID namespace, binary and command line); otherwise it is left
+and logged.
+Nothing but `nginx -t` and `nginx -v` ever runs in the container.
+
+### When the container is not running
+
+A change is never applied untested, and the test needs the running
+container:
+
+| Operation | Container not running |
+| --- | --- |
+| Start, restart | Started without the test, as above |
+| Stop | Succeeds with `changed: false` when stopped |
+| Configuration test | `nginx-not-running` inside the operation, nothing tested |
+| Reload | `nginx-not-running` (422) before any operation exists; a paused container is refused too |
+| Enable, disable, add, update | `dependency-unavailable`, nothing changed |
+
+### Unsupported setups
+
+These are not supported, and the provider reports them rather than
+guessing:
+
+- **Rootless Docker and userns-remap.** An Engine running rootless or
+  with user-namespace remapping, or a container with a `UsernsMode` other
+  than `host`, makes the provider `unavailable`: "rootless Docker and
+  user-namespace remapping are not supported".
+- **Images where nginx is not PID 1.** Nexus treats the container's main
+  process as nginx's master. An image that runs nginx under a shell,
+  `tini` (`docker run --init`) or a supervisor is not supported. The
+  official image runs nginx itself as the main process.
+- **More than one nginx container,** containers on a remote Engine,
+  `nexusd` itself in a container, Podman, Kubernetes and Swarm.
+
+### The docker provider acts on the same container
+
+The docker provider (`nexus container stop`, `restart`, `update` and
+`remove`) can act on the nginx container at the same time as an nginx
+operation, in its own queue. There is no exclusion between the two. An
+nginx operation that then finds the container stopped, restarted or
+recreated (an update recreates it with a new ID) reports what it saw, for
+example `outcome-unknown` when the container was replaced mid-operation,
+and never acts on the new container. Manage the nginx container through
+`nexus nginx` while an nginx operation may run, and use `nexus container`
+on it only when none is queued or running.
+
 ## Problem types
 
 | Problem | Status | When |
 | --- | --- | --- |
 | `nginx-config-invalid` | 422, or inside the operation | `nginx -t` failed. Carries `testOutput`, and `rolledBack` when a change was undone |
 | `nginx-config-unmanaged` | 422 | The site is a symlink, not a regular file, not owned by root, has an invalid name, or is in conflict. Carries `reason` and `fileName` |
-| `nginx-not-running` | 422 | A reload of a stopped nginx. Carries `state` |
+| `nginx-not-running` | 422, or inside the operation | A reload of a stopped nginx. With `runtime: docker`: a reload of a container that is not running (paused included), and inside the operation a configuration test of one. Carries `state` |
 | `nginx-reload-failed` | Inside the operation | A reload was rejected or the master exited. Carries `observed`, `rolledBack`, `rollbackReload` and `testOutput` |
 | `conflict` | 409 | `add` or `ifMatch: none` of an existing site, or a stale `ifMatch` |
 | `validation-failed` | 422 | A bad name, content that is not UTF-8, holds a NUL or is too large, or `enabled` on an existing site |
-| `dependency-unavailable` | Inside the operation | A test or an init system call could not run or timed out, a shadow test could not run, nginx's master could not be identified, or nginx did not reach the commanded state. The detail says what, if anything, was changed or rolled back |
+| `dependency-unavailable` | Inside the operation | A test or an init system call could not run or timed out, a shadow test could not run, nginx's master could not be identified, or nginx did not reach the commanded state. With `runtime: docker`, also an operation that is not yet supported there, or a change while the container is not running. The detail says what, if anything, was changed or rolled back |
 | `outcome-unknown` | Inside the operation | See [above](#what-outcome-unknown-means) |
 
 The [API reference](api.md#schemas) has each problem's schema.

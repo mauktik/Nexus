@@ -4,7 +4,7 @@
 
 Get nginx's status
 
-Returns one item, the nginx service: its state (running, stopped, failed, starting, stopping or unknown), when it entered that state (null when the init system does not say), the master PID, the nginx version from nginx -v, the init system, and the effective service, includeDir, includeSuffix and disabledSuffix. Read-only; runs no configuration test. Succeeds with stopped or failed when nginx is down; fails only with capability-unavailable when the provider is unavailable.
+Returns one item, the nginx service: its state (running, stopped, failed, starting, stopping or unknown), when it entered that state (null when the init system does not say), the master PID, the nginx version from nginx -v, the init system (systemd or openrc, or docker with the nginx container's name as the service), and the effective service, includeDir, includeSuffix and disabledSuffix. With runtime: docker the state is the container's and the master PID is its main process as the host sees it. Read-only; runs no configuration test. Succeeds with stopped or failed when nginx is down; fails only with capability-unavailable when the provider is unavailable.
 
 ## Usage
 

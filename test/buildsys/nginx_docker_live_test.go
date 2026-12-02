@@ -24,6 +24,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 const (
@@ -126,8 +128,6 @@ func ndEvidenceFiles(t *testing.T, root string) []string {
 // nginx-docker-runtime TC-61: docs/nginx.md documents running nginx in Docker
 // Owner WI 3.3. Type: unit. Requirements: FR-16, CON-1, ASM-5 (OQ-5), OOS-3, OOS-4.
 func TestNginxDockerDocsPart1(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-61 (WI 3.3)")
-
 	doc := readDoc(t, "docs/nginx.md")
 	sec := section(doc, "Running nginx in Docker")
 	if sec == "" {
@@ -136,8 +136,19 @@ func TestNginxDockerDocsPart1(t *testing.T) {
 	requireAll(t, `docs/nginx.md "Running nginx in Docker"`, sec,
 		"runtime", "container.name", "container.includeDir", "container.nginx", "/usr/sbin/nginx",
 		"/srv/nginx", "/etc/nginx", "/srv/nginx/conf.d", "/etc/nginx/conf.d",
-		"stop grace", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "initSystem: docker",
+		"stop grace", "StopTimeout", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "initSystem: docker",
 		"nginx-not-running", "rootless", "userns-remap", "not supported", "nexus container")
+	// While Phase 4 and Phase 5 are open, reload, changes and whatIf are
+	// "not yet supported" in docker mode; TC-72 and TC-86 retire this.
+	for _, w := range []string{"reload", "enable", "whatIf"} {
+		found := false
+		for _, l := range strings.Split(sec, "\n") {
+			found = found || strings.Contains(l, "not yet supported") && strings.Contains(l, w)
+		}
+		if !found {
+			t.Errorf(`the docker section has no line saying %s is "not yet supported"`, w)
+		}
+	}
 	if !strings.Contains(sec, "PID 1") && !strings.Contains(sec, "main process") {
 		t.Error(`the docker section does not say nginx must be the container's main process (OOS-4)`)
 	}
@@ -206,34 +217,135 @@ func TestNginxDockerDocsPart1(t *testing.T) {
 // with placeholders only
 // Owner WI 3.3. Type: unit. Requirements: FR-16, CON-1.
 func TestDefaultYAMLDockerExample(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-62 (WI 3.3)")
+	root := repoRoot(t)
+	data := readDoc(t, "deploy/nexusd.default.yaml")
+	var block []string
+	in, begun, ended := false, false, false
+	for _, l := range strings.Split(data, "\n") {
+		switch strings.TrimSpace(l) {
+		case ndYAMLBegin:
+			in, begun = true, true
+			continue
+		case ndYAMLEnd:
+			in, ended = false, true
+		}
+		if !in {
+			continue
+		}
+		i := strings.Index(l, "# ")
+		if i < 0 || strings.TrimSpace(l[:i]) != "" {
+			t.Fatalf("a line of the docker example is not a comment: %q", l)
+		}
+		block = append(block, l[:i]+l[i+2:])
+	}
+	if !begun || !ended || len(block) == 0 {
+		t.Fatalf("deploy/nexusd.default.yaml has no docker example between %q and %q", ndYAMLBegin, ndYAMLEnd)
+	}
+	text := strings.Join(block, "\n")
 
-	// Setup: Extract the commented docker example block from deploy/nexusd.default.yaml (the lines
-	//   between its marker comments, which WI 3.3 chooses and this test names), strip one leading
-	//   "# ", and merge it into a copy of the default yaml in t.TempDir().
-	// Steps:
-	//   1. run(t, root, nil, "go", "run", "./cmd/nexusd", "validate-config", "--config", copy).
-	//   2. ndScanSensitive over the block, and check every absolute path in it is one of
-	//      /srv/nginx/conf.d, /etc/nginx/conf.d, /usr/sbin/nginx, /run/docker.sock.
-	// Expected:
-	//   - Step 1 exits 0.
-	//   - The block names container `nginx`, /srv/nginx/conf.d and /etc/nginx/conf.d only.
-	//   - TestTCRA92 and TestDefaultConfigMatchesDefaultsAndHasEveryKey still pass (comments only).
+	// The block is the providers.nginx keys of the example: merge them into
+	// a copy of the default file and validate it.
+	var ex map[string]any
+	if err := yaml.Unmarshal([]byte(text), &ex); err != nil {
+		t.Fatalf("the docker example is not YAML: %v\n%s", err, text)
+	}
+	exNginx, ok := ex["nginx"].(map[string]any)
+	if !ok || len(ex) != 1 {
+		t.Fatalf("the docker example must be one nginx: section, got %v", ex)
+	}
+	var def map[string]any
+	if err := yaml.Unmarshal([]byte(data), &def); err != nil {
+		t.Fatal(err)
+	}
+	provs, _ := def["providers"].(map[string]any)
+	defNginx, _ := provs["nginx"].(map[string]any)
+	if defNginx == nil {
+		t.Fatal("deploy/nexusd.default.yaml has no providers.nginx")
+	}
+	ndMerge(defNginx, exNginx)
+	merged, err := yaml.Marshal(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(t.TempDir(), "nexusd.yaml")
+	if err := os.WriteFile(cfg, merged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := run(t, root, nil, "go", "run", "./cmd/nexusd", "validate-config", "--config", cfg); code != 0 {
+		t.Fatalf("validate-config of the default file with the docker example exited %d:\n%s", code, out)
+	}
+
+	// Placeholders only (CON-1).
+	ctr, _ := defNginx["container"].(map[string]any)
+	if defNginx["runtime"] != "docker" || defNginx["includeDir"] != "/srv/nginx/conf.d" || ctr["name"] != "nginx" ||
+		ctr["includeDir"] != "/etc/nginx/conf.d" {
+		t.Errorf("the docker example is not runtime docker, includeDir /srv/nginx/conf.d, container nginx at "+
+			"/etc/nginx/conf.d: %v", defNginx)
+	}
+	ndScanSensitive(t, "the default yaml's docker example", text)
+	allowed := map[string]bool{"/srv/nginx/conf.d": true, "/etc/nginx/conf.d": true, "/usr/sbin/nginx": true,
+		"/run/docker.sock": true}
+	for _, m := range ndAbsPathRE.FindAllStringSubmatch(text, -1) {
+		if !allowed[m[1]] {
+			t.Errorf("the docker example names the path %s (placeholders only)", m[1])
+		}
+	}
+}
+
+// The marker comments around the default yaml's docker example.
+const (
+	ndYAMLBegin = "# docker example: begin"
+	ndYAMLEnd   = "# docker example: end"
+)
+
+// ndAbsPathRE finds an absolute path in YAML text.
+var ndAbsPathRE = regexp.MustCompile(`(?:^|[\s:"'=])(/[A-Za-z0-9._/-]+)`)
+
+// ndMerge sets every key of src in dst, merging nested maps.
+func ndMerge(dst, src map[string]any) {
+	for k, v := range src {
+		if sm, ok := v.(map[string]any); ok {
+			if dm, ok := dst[k].(map[string]any); ok {
+				ndMerge(dm, sm)
+				continue
+			}
+		}
+		dst[k] = v
+	}
 }
 
 // nginx-docker-runtime TC-63: Spec descriptions mention docker, and the generated references are
 // current
 // Owner WI 3.3. Type: unit. Requirements: FR-16, OQ-4.
 func TestNginxSpecMentionsDocker(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-63 (WI 3.3)")
-
 	api := readDoc(t, "docs/api.md")
 	requireAll(t, "docs/api.md", api,
 		"systemd, openrc or docker",
 		"inside the container with runtime: docker")
-	// The Start, Stop, Restart and Status op descriptions each mention the container; the
-	// developer pins the exact sentences WI 3.3 writes in spec.go here, and the existing
-	// gendocs_test.go docs-check guard keeps docs/api.md, docs/cli/* and docs/mcp.md current.
+	// The sentences WI 3.3 writes in spec.go, each in its own op's section.
+	for _, c := range []struct{ op, want string }{
+		{"GET /v1/providers/nginx/service`", "or docker with the nginx container's name as the service"},
+		{"POST /v1/providers/nginx/actions/test`", "inside the container with runtime: docker"},
+		{"POST /v1/providers/nginx/actions/start`", "With runtime: docker the container is started through the " +
+			"Docker Engine"},
+		{"POST /v1/providers/nginx/actions/stop`", "With runtime: docker the container is stopped through the " +
+			"Docker Engine"},
+		{"POST /v1/providers/nginx/actions/restart`", "With runtime: docker the container is restarted through " +
+			"the Docker Engine"},
+	} {
+		sec := section(api, c.op)
+		if sec == "" {
+			t.Errorf("docs/api.md has no section for %s", c.op)
+			continue
+		}
+		requireAll(t, "docs/api.md "+c.op, sec, c.want)
+	}
+	for _, page := range []string{"docs/cli/nexus_nginx_start.md", "docs/cli/nexus_nginx_stop.md",
+		"docs/cli/nexus_nginx_restart.md", "docs/cli/nexus_nginxconfig_test.md", "docs/cli/nexus_nginx_get.md"} {
+		requireAll(t, page, readDoc(t, page), "runtime: docker")
+	}
+	// The existing gendocs_test.go docs-check guard keeps docs/api.md,
+	// docs/cli/* and docs/mcp.md current.
 }
 
 // nginx-docker-runtime TC-72: docs/nginx.md documents docker reload and outcome-unknown
