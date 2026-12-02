@@ -176,7 +176,10 @@ From the checkout, with the `nexus` CLI of the release on the `PATH`:
 
    Check the run identity, the bind mount it found and the chosen port. The
    raw transcript names the real host, so it is written outside the
-   checkout by default (`${TMPDIR:-/tmp}/nexus-live/`), and the script
+   checkout by default (`${TMPDIR:-/tmp}/nexus-live/`, created `0700`; the
+   script refuses an existing one that is a symlink, that another user owns
+   or that the group or others can write, and appends through one open
+   descriptor), and the script
    refuses a `--transcript` inside a git work tree unless git ignores that
    name. Never `git add` it before it is scrubbed (step 5).
 

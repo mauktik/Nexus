@@ -211,7 +211,21 @@ if [ -z "$TRANSCRIPT" ]; then
 	_h=local
 	[ -z "$SSH_TARGET" ] || _h=${SSH_TARGET#*@}
 	_dir=${TMPDIR:-/tmp}/nexus-live
-	(umask 077; mkdir -p "$_dir") 2>/dev/null || { echo "$PROG: cannot create $_dir for the transcript; pass --transcript" >&2; exit 2; }
+	# A shared /tmp lets another user create this name first, as a directory
+	# they own: then they could rename the transcript away and put their own
+	# file at its name. So the directory is made 0700 here, and an existing one
+	# is trusted only when it is a real directory (not a symlink) that this
+	# user owns (test -O) and that neither the group nor others can write.
+	(umask 077; mkdir -m 700 "$_dir") 2>/dev/null || [ -d "$_dir" ] || { echo "$PROG: cannot create $_dir for the transcript; pass --transcript" >&2; exit 2; }
+	_ls=$(ls -ldn "$_dir" 2>/dev/null)
+	case $_ls in
+	d????[!w]??[!w]*) _wr= ;;
+	*) _wr=1 ;;
+	esac
+	if [ -L "$_dir" ] || [ ! -O "$_dir" ] || [ -n "$_wr" ]; then
+		echo "$PROG: $_dir is not a real directory owned by you and closed to group and others (ls: $_ls): another user may have made it. Remove it, or pass --transcript" >&2
+		exit 2
+	fi
 	TRANSCRIPT=$_dir/nginx-docker-check-$_h-$(date -u +%Y%m%dT%H%M%SZ).txt
 fi
 # The raw transcript names the real host, NEXUS_URL and paths, and this
@@ -232,6 +246,16 @@ if [ -e "$TRANSCRIPT" ] || [ -L "$TRANSCRIPT" ]; then
 fi
 if ! (umask 077; set -C; : >"$TRANSCRIPT") 2>/dev/null; then
 	echo "$PROG: cannot create the transcript $TRANSCRIPT" >&2
+	exit 2
+fi
+# Open it once, on descriptor 4, and append through that descriptor only
+# (tee -a /dev/fd/4): a name swapped for another file or a symlink after this
+# point cannot redirect the transcript. A file that is not the empty one
+# created above (owned by this user) is refused.
+TOUT=/dev/fd/4
+exec 4>>"$TRANSCRIPT"
+if [ ! -O "$TOUT" ] || [ -s "$TOUT" ]; then
+	echo "$PROG: the transcript $TRANSCRIPT is not the empty file this run created: it was replaced while it was being opened" >&2
 	exit 2
 fi
 TMPD=$(mktemp -d "${TMPDIR:-/tmp}/nginx-docker-check.XXXXXX") || { echo "$PROG: mktemp failed" >&2; exit 2; }
@@ -268,7 +292,7 @@ ID_KERNEL=$BLANK ID_ENGINE=$BLANK ID_DIGEST=$BLANK
 
 # --- transcript ----------------------------------------------------------
 
-log() { printf '%s\n' "$*" | tee -a "$TRANSCRIPT"; }
+log() { printf '%s\n' "$*" | tee -a "$TOUT"; }
 note() { log "[$(date -u +%H:%M:%S)] $*"; }
 
 # shown ARG...: the arguments as a shell would need them typed.
@@ -385,7 +409,7 @@ hx_in() {
 hrun() {
 	log "\$ [host] $1"
 	hx "$1"
-	[ -z "$HX_OUT" ] || printf '%s\n' "$HX_OUT" | tee -a "$TRANSCRIPT"
+	[ -z "$HX_OUT" ] || printf '%s\n' "$HX_OUT" | tee -a "$TOUT"
 	[ "$HX_RC" -eq 0 ] || log "(exit $HX_RC)"
 	return "$HX_RC"
 }
@@ -686,8 +710,8 @@ nx() {
 	NX_OUT=$(with_timeout "$NX_TIMEOUT" "$NEXUS_CLI" --host "$NXHOST" "$@" 2>"$TMPD/nxerr")
 	NX_RC=$?
 	NX_ERR=$(cat "$TMPD/nxerr")
-	[ -z "$NX_OUT" ] || printf '%s\n' "$NX_OUT" | tee -a "$TRANSCRIPT"
-	[ -z "$NX_ERR" ] || printf '%s\n' "$NX_ERR" | sed 's/^/(stderr) /' | tee -a "$TRANSCRIPT"
+	[ -z "$NX_OUT" ] || printf '%s\n' "$NX_OUT" | tee -a "$TOUT"
+	[ -z "$NX_ERR" ] || printf '%s\n' "$NX_ERR" | sed 's/^/(stderr) /' | tee -a "$TOUT"
 	[ "$NX_RC" -eq 0 ] || log "(exit $NX_RC)"
 	return "$NX_RC"
 }
@@ -739,7 +763,7 @@ setup_client() {
 		;;
 	esac
 	_rc=$?
-	sed 's#[^ ]*/xdg/nexus/config.yaml#<throwaway client config>#' "$TMPD/hostadd" | tee -a "$TRANSCRIPT"
+	sed 's#[^ ]*/xdg/nexus/config.yaml#<throwaway client config>#' "$TMPD/hostadd" | tee -a "$TOUT"
 	[ "$_rc" -eq 0 ] || refuse "nexus host add failed (exit $_rc)"
 }
 
@@ -1279,7 +1303,7 @@ site_add() {
 	M1=$(content M1) M2=$(content M2) M3=$(content M3)
 	S1=$(sha_text "$M1") S2=$(sha_text "$M2") S3=$(sha_text "$M3")
 	log "  M1 (sha256 $S1):"
-	printf '%s\n' "$M1" | sed 's/^/    | /' | tee -a "$TRANSCRIPT"
+	printf '%s\n' "$M1" | sed 's/^/    | /' | tee -a "$TOUT"
 	log "  M2 sha256 $S2, M3 sha256 $S3: the same with M2 and M3 as the mark"
 	ENABLED_EVER=1
 	save_state
@@ -1463,7 +1487,7 @@ step5() {
 	hx "{ $(snap_cmd "$ROOTDIR"); }"
 	_l0=$HX_OUT
 	log "  under $ROOTDIR: $(printf '%s\n' "$_l0" | grep -c .) entries (type, mode, owner, size, mtime, sha256):"
-	printf '%s\n' "$_l0" | sed 's/^/    /' | tee -a "$TRANSCRIPT"
+	printf '%s\n' "$_l0" | sed 's/^/    /' | tee -a "$TOUT"
 	op nginxsite add "$SITE_W" --content "$(content M5 "$SITE_W")" --what-if
 	if [ "$OPS" = Succeeded ] && [ "$(json_bool valid "$OPJ")" = true ]; then _a="valid whatIf: Succeeded, valid true"; else _a="valid whatIf: $OPS${OPP:+ $OPP}, valid $(json_bool valid "$OPJ")"; fi
 	op nginxsite add "$SITE_W" --content "$BAD_CONTENT" --what-if
@@ -1479,7 +1503,7 @@ step5() {
 		_d="listing and sha256 under the bind directory unchanged"
 	else
 		log "  under $ROOTDIR, before and after:"
-		diff "$TMPD/l0" "$TMPD/l1" | tee -a "$TRANSCRIPT"
+		diff "$TMPD/l0" "$TMPD/l1" | tee -a "$TOUT"
 		_d="listing or sha256 under the bind directory changed"
 	fi
 	item 5 "$_a; $_b; $_c; $_d"
@@ -1542,7 +1566,7 @@ if [ "$MODE" = cleanup ]; then
 	state_dir_ours
 	if load_state; then
 		log "state of the interrupted run ($H_STATE/state):"
-		printf '%s\n' "$STATE_TEXT" | sed 's/^/  /' | tee -a "$TRANSCRIPT"
+		printf '%s\n' "$STATE_TEXT" | sed 's/^/  /' | tee -a "$TOUT"
 		setup_client || log "(no NEXUS_TOKEN and no --nexus-host: an operation a run left cannot be asked about)"
 	else
 		setup_client || log "(no NEXUS_TOKEN and no --nexus-host: the provider cannot be asked)"
@@ -1589,7 +1613,7 @@ fi
 log ""
 note "== Facts"
 log "\$ $(shown "$NEXUS_CLI" --version)"
-"$NEXUS_CLI" --version 2>&1 | tee -a "$TRANSCRIPT"
+"$NEXUS_CLI" --version 2>&1 | tee -a "$TOUT"
 provider
 identity
 log ""
