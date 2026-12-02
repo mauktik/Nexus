@@ -199,6 +199,31 @@ var perInitCases = map[string]map[platform.InitSystem]string{
 	"TestSystemdAvailabilityRefusesSilentDowngrade": {platform.Systemd: "SKIP", platform.OpenRC: "PASS"},
 }
 
+// scanDir is where the completeness scans find the sources they read: kind
+// is "nginx" (the nginx package's test files) or "integration" (this
+// package's). run.sh copies them to $NEXUS_SCAN_DIR/<kind> and sets it, and
+// there a missing source fails the scan; elsewhere the repository tree
+// beside this package is used, and a missing one skips it.
+func scanDir(t *testing.T, kind string) (dir string, required bool) {
+	t.Helper()
+	if d := os.Getenv("NEXUS_SCAN_DIR"); d != "" {
+		return filepath.Join(d, kind), true
+	}
+	if kind == "nginx" {
+		return filepath.Join("..", "..", "internal", "providers", "nginx"), false
+	}
+	return ".", false
+}
+
+// scanMissing skips the scan, or fails it where run.sh required it.
+func scanMissing(t *testing.T, required bool, format string, args ...any) {
+	t.Helper()
+	if required {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // nginxRootCases are the nginx package's T0-root cases (nginx-docker-runtime
 // TC-78). run.sh runs them as root into nginx-root.log, and each must PASS
 // there: a missing case, a FAIL or a skip for root fails the check, so a
@@ -259,12 +284,12 @@ func rootCaseNames(src string) []string {
 // calls requireShadowRoot is in nginxRootCases, and every listed case is
 // one of them or of the host shadow tests.
 func TestNginxRootCasesComplete(t *testing.T) {
-	dir := filepath.Join("..", "..", "internal", "providers", "nginx")
+	dir, req := scanDir(t, "nginx")
 	var found []string
 	for _, f := range nginxRootSources {
 		b, err := os.ReadFile(filepath.Join(dir, f))
 		if err != nil {
-			t.Skipf("the nginx package source is not beside this test: %v", err)
+			scanMissing(t, req, "the nginx package source is not beside this test: %v", err)
 		}
 		found = append(found, rootCaseNames(string(b))...)
 	}
@@ -447,10 +472,10 @@ func linuxCaseNames(srcs map[string]string) []string {
 // nginxLinuxCases, and every listed case is one of them, an extra, or a
 // root case's sibling that exists in the package.
 func TestNginxLinuxCasesComplete(t *testing.T) {
-	dir := filepath.Join("..", "..", "internal", "providers", "nginx")
+	dir, req := scanDir(t, "nginx")
 	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
 	if err != nil || len(files) == 0 {
-		t.Skipf("the nginx package source is not beside this test: %v", err)
+		scanMissing(t, req, "the nginx package source is not beside this test: %v", err)
 	}
 	srcs := map[string]string{}
 	all := map[string]bool{}
@@ -587,9 +612,10 @@ var nginxDockerT1Cases = []string{
 }
 
 func TestNginxDockerT1CasesComplete(t *testing.T) {
-	b, err := os.ReadFile("nginx_docker_test.go")
+	dir, req := scanDir(t, "integration")
+	b, err := os.ReadFile(filepath.Join(dir, "nginx_docker_test.go"))
 	if err != nil {
-		t.Skipf("nginx_docker_test.go is not beside this test: %v", err)
+		scanMissing(t, req, "nginx_docker_test.go is not beside this test: %v", err)
 	}
 	var found []string
 	for name := range testBodies(string(b)) {

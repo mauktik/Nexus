@@ -909,6 +909,12 @@ if [ "$PARITY" = 1 ]; then
 	for f in nsjoin_linux.go shadow_linux.go dockershadow_linux.go helper.go; do
 		docker cp "internal/providers/nginx/$f" "$container:/harness/parity/nginx/$f"
 	done
+	# The completeness scans of test/integration (TestNginxRootCasesComplete,
+	# TestNginxLinuxCasesComplete, TestNginxDockerT1CasesComplete) read the
+	# test sources; NEXUS_SCAN_DIR points them here, and a missing one fails.
+	docker exec "$container" mkdir -p /harness/scan/nginx /harness/scan/integration
+	(cd internal/providers/nginx && tar -cf - ./*_test.go) | docker exec -i "$container" tar -xf - -C /harness/scan/nginx
+	docker cp test/integration/nginx_docker_test.go "$container:/harness/scan/integration/nginx_docker_test.go"
 	# The svcctl fake's -trimpath source path is relative: it resolves from
 	# the working directory, as it does from /harness for integration.test.
 	docker exec "$container" ln -s /harness/src/github.com /harness/parity/nginx/github.com
@@ -948,9 +954,11 @@ else
 	# NEXUS_REQUIRE_DOCKER_NGINX=1: the nginx docker-runtime suite
 	# (nginx_docker_test.go, nginx-docker-runtime WI 6.1) fails rather than
 	# skips when the nested Engine or the nginx image pull is unavailable.
+	scanenv=()
+	[ "$PARITY" != 1 ] || scanenv=(-e NEXUS_SCAN_DIR=/harness/scan)
 	docker exec -w /harness -e NEXUS_HARNESS=1 -e "NEXUS_HARNESS_ARCH=$goarch" \
 		-e "NEXUS_HARNESS_EXPECT_FAIL=${NEXUS_HARNESS_EXPECT_FAIL:-}" -e NEXUS_REQUIRE_DOCKER_NGINX=1 \
-		"$container" /harness/integration.test "${args[@]}" 2>&1 | tee "$LOGS/test.log"
+		${scanenv[@]+"${scanenv[@]}"} "$container" /harness/integration.test "${args[@]}" 2>&1 | tee "$LOGS/test.log"
 fi
 status=${PIPESTATUS[0]}
 set -e
