@@ -177,6 +177,9 @@ func runToggle(ctx context.Context, e env, in helperInput, enable bool) (any, *h
 	if herr != nil {
 		return nil, herr
 	}
+	if herr := refuseStoppedChange(e, in, running, st); herr != nil {
+		return nil, herr
+	}
 
 	if err := RenameNoReplace(dirfd, t.from, t.to); err != nil {
 		return nil, t.renameFailed(dirfd, orig, err)

@@ -979,6 +979,9 @@ func TestDockerActionsNeverCallHost(t *testing.T) {
 		bare(actionStart), bare(actionRestart), bare(actionStop),
 	}
 	built := 0
+	// The env's signal is the recording one (WI 4.2): no test sends a real
+	// signal, and every call it records is checked below.
+	sig := &recSignal{t: t, f: r.f, line: &timeline{}}
 	build := func(in helperInput, out io.Writer) (env, error) {
 		e, err := newEnv(in, out)
 		if err != nil {
@@ -987,6 +990,8 @@ func TestDockerActionsNeverCallHost(t *testing.T) {
 		built++
 		if e.docker == nil {
 			t.Errorf("newEnv built no docker env for %s", in.Action)
+		} else {
+			e.docker.signal = sig.signal
 		}
 		if _, ok := e.svc.(dockerController); !ok {
 			t.Errorf("%s: the env's service control is %T; want the docker controller", in.Action, e.svc)
@@ -1044,5 +1049,12 @@ func TestDockerActionsNeverCallHost(t *testing.T) {
 	}
 	if d := r.f.Denied(); len(d) != 0 {
 		t.Errorf("the fake denied %d calls: %+v", len(d), d)
+	}
+	// From WI 4.2 every signal is SIGHUP (recSignal fails the test for any
+	// other) to the master the docker policy identified, with same passed.
+	// The host /proc identifies no master of the fake container, so no
+	// docker action here reloads, and none signals.
+	for _, e := range sig.line.of("signal", "") {
+		t.Errorf("a signal call: %+v; no docker action here identifies a master", e)
 	}
 }

@@ -337,7 +337,8 @@ func runWrite(ctx context.Context, e env, in helperInput) (any, *helperError) {
 // dockerWriteGate is runWrite's docker branch, before the backup (OQ-1,
 // FR-12). A whatIf or a write to a disabled site is shadow-tested inside
 // the container, so it needs the docker shadow test and a running
-// container; a write to an enabled site needs reload verification.
+// container; a write to an enabled site needs reload verification, which
+// ships (WI 4.2): its stopped-container refusal follows resolveMaster.
 func dockerWriteGate(ctx context.Context, e env, in helperInput, enabled bool) *helperError {
 	if in.WhatIf || !enabled {
 		if herr := dockerGate(e, "shadow"); herr != nil {
@@ -403,6 +404,9 @@ func (w *write) run(ctx context.Context) (any, *helperError) {
 		var herr *helperError
 		running, m, st, herr = resolveMaster(ctx, e, w.in)
 		if herr != nil {
+			return nil, herr
+		}
+		if herr := refuseStoppedChange(e, w.in, running, st); herr != nil {
 			return nil, herr
 		}
 	}

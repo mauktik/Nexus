@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -52,14 +53,21 @@ type dockerEnv struct {
 	// tail is the container's last log lines, for a start or restart that
 	// did not end running (A-12), or "" when they cannot be read.
 	tail func(ctx context.Context) string
+	// signal sends sig to pid only when same() passes after a pidfd for pid
+	// is open: pidfdSignal (D-15). Tests replace it with one that records
+	// the call and hands the signal to the fake Engine's side of the kernel.
+	signal func(pid int, sig syscall.Signal, same func() error) error
 	// close releases what the env holds. runAction calls it once the action
 	// is done.
 	close func()
 
 	// mu guards pidNS, the container's PID namespace as pinned by the
-	// operation's first identification, or "" before it.
-	mu    sync.Mutex
-	pidNS string
+	// operation's first identification, or "" before it, and the main pid
+	// and StartedAt the pin read.
+	mu         sync.Mutex
+	pidNS      string
+	pinPID     int
+	pinStarted string
 }
 
 // newDockerEnv builds the env of a docker-mode operation: one Engine client
@@ -78,7 +86,7 @@ func newDockerEnv(in helperInput, out io.Writer) (env, error) {
 		return env{}, errors.New("the helper's input has runtime docker but no container")
 	}
 	t := &dockerTarget{eng: eng, name: in.Container.Name, timeout: in.Settings.StateTimeout, log: out, pin: true}
-	d := &dockerEnv{target: t, unsupported: dockerUnsupported}
+	d := &dockerEnv{target: t, unsupported: dockerUnsupported, signal: pidfdSignal}
 	d.tail = d.logTail
 	d.validate = d.identifyMaster
 	// The handle is read when the env closes, as every other use reads it.
@@ -178,19 +186,17 @@ func (d *dockerEnv) pinPIDNamespace(ctx context.Context, r ProcReader, pid int) 
 		return "", fmt.Errorf("container %s started again while its master was identified: main pid %d started %s, "+
 			"now main pid %d started %s", t.ref(), pid, last.State.StartedAt, nowPid, nowStarted)
 	}
-	d.pidNS = ns
+	d.pidNS, d.pinPID, d.pinStarted = ns, pid, last.State.StartedAt
 	t.logf("docker: container %s's PID namespace is %s (main pid %d, started %s)", t.ref(), ns, pid,
 		last.State.StartedAt)
 	return ns, nil
 }
 
-// dockerUnsupported is the phase gate of this phase (FR-12): reload
-// verification (Phase 4) and the shadow test (Phase 5) are not shipped yet.
+// dockerUnsupported is the phase gate (FR-12): the shadow test (Phase 5)
+// is not shipped yet. Reload, the toggles and enabled-site writes are
+// (WI 4.2).
 func dockerUnsupported(feature string) string {
-	switch feature {
-	case "reload":
-		return "reload verification is not yet supported with runtime: docker; nothing was changed"
-	case "shadow":
+	if feature == "shadow" {
 		return errDockerShadowUnsupported.Error() + "; nothing was changed"
 	}
 	return ""
@@ -246,9 +252,157 @@ func requireRunning(ctx context.Context, e env, in helperInput, forTest bool) *h
 			"inside the running container; start nginx first; nothing was tested", service, st.State).
 			with("state", string(st.State))
 	}
+	return changeRefused(service, st)
+}
+
+// changeRefused is OQ-1's refusal of a change while the container is not
+// running (A-20): a toggle, or a write to an enabled or a disabled site, is
+// tested inside the running container, so it is not made.
+func changeRefused(service string, st svcctl.Status) *helperError {
+	now := "not running"
+	if st.State == svcctl.Stopped {
+		now = "stopped"
+	}
 	return failure(problem.DependencyUnavailable, "nginx's container %s is %s: with runtime: docker a change is "+
-		"tested inside the running container, so it is not made while the container is not running; start nginx "+
-		"first; nothing was changed", service, st.State)
+		"tested inside the running container, so it is not made while the container is %s; start nginx first; "+
+		"nothing was changed", service, st.State, now)
+}
+
+// refuseStoppedChange is the docker branch that follows resolveMaster in
+// runToggle and in runWrite for an enabled site (A-20, F10): a container
+// that is not running refuses the change before the rename or the backup.
+// The state is resolveMaster's own Status: no other inspect is made.
+func refuseStoppedChange(e env, in helperInput, running bool, st svcctl.Status) *helperError {
+	if e.docker == nil || running {
+		return nil
+	}
+	say(e.out, "nginx-op: nginx's container %s is %s (docker: %s)", in.Settings.Service, st.State, st.Raw)
+	return changeRefused(in.Settings.Service, st)
+}
+
+// restartClause names the container's start as the operation pinned it and
+// as its last inspect shows it, when the two differ: the container started
+// again after the operation identified its master. It is "" before the pin
+// and while the start is the pinned one.
+func (d *dockerEnv) restartClause() string {
+	d.mu.Lock()
+	pinPID, pinStarted := d.pinPID, d.pinStarted
+	d.mu.Unlock()
+	last, ok := d.target.lastInspect()
+	if pinStarted == "" || !ok || last.State == nil || last.State.StartedAt == pinStarted {
+		return ""
+	}
+	return fmt.Sprintf("; container %s started again during the operation: main pid %d started %s, now main pid "+
+		"%d started %s", d.target.ref(), pinPID, pinStarted, last.State.Pid, last.State.StartedAt)
+}
+
+// hupNotSent is dockerEnv.reload's error: no HUP was sent. It wraps
+// svcctl.ErrNotStarted, so reloadAndVerify reads it as a reload that could
+// not run, and also errContainerReplaced when the pre-send inspect found the
+// container removed or replaced (FR-5). It wraps nothing else: an inspect's
+// error, a deadline included, is only quoted (D-14, D-15).
+type hupNotSent struct {
+	msg      string
+	replaced bool
+}
+
+func (e hupNotSent) Error() string { return e.msg }
+
+func (e hupNotSent) Unwrap() []error {
+	if e.replaced {
+		return []error{svcctl.ErrNotStarted, errContainerReplaced}
+	}
+	return []error{svcctl.ErrNotStarted}
+}
+
+// errNotIdentified is the identity re-check's refusal (A-54): the process
+// behind the pidfd is no longer the master the operation identified.
+type errNotIdentified struct{ reason string }
+
+func (e errNotIdentified) Error() string { return e.reason }
+
+// masterExited reports whether pid is gone from /proc or a zombie, as far
+// as a fresh read shows.
+func masterExited(r ProcReader, pid int) bool {
+	snap, err := r.Snapshot()
+	if err != nil {
+		return false
+	}
+	p, ok := snap[pid]
+	return !ok || p.ended()
+}
+
+// reload is docker mode's reload signal (D-15, Data Flow 5 step 3), which
+// reloadAndVerify's docker branch calls in place of the init system's
+// reload. It runs in the helper, host root in the host PID namespace, so it
+// joins no namespace (A-55):
+//  1. the pre-send check (D-14, A-52): one inspect of the pinned ID,
+//     bounded by the target's stateTimeout. The container must be running,
+//     not paused, with State.Pid the identified master m. A paused master
+//     would hold the HUP until it is thawed, and a restarting container has
+//     no master;
+//  2. the send (A-54): signal(m.PID, SIGHUP, same), where same requires
+//     validate to return exactly m once the pidfd is open. After the pin
+//     validate reads only the host's /proc, so the send makes no Engine
+//     call.
+//
+// nil means the kernel accepted the HUP: Result{ExitCode: 0}. Every error
+// is a hupNotSent, so nothing was sent, naming the cause: the pre-send
+// check, the master gone (ESRCH), the identity mismatch, no pidfd support
+// (ENOSYS: Linux 5.3 or later, A-31), or a refusal (EPERM, EACCES; A-55).
+// A docker reload is never "possibly delivered".
+func (d *dockerEnv) reload(ctx context.Context, r ProcReader, m Master, nginxPath string) (svcctl.Result, error) {
+	t := d.target
+	name := t.ref()
+	notSent := func(replaced bool, format string, args ...any) (svcctl.Result, error) {
+		msg := fmt.Sprintf(format, args...)
+		t.logf("nginx-op: SIGHUP not sent: %s", msg)
+		return svcctl.Result{}, hupNotSent{msg: msg, replaced: replaced}
+	}
+	c, err := t.Inspect(ctx)
+	if err != nil {
+		return notSent(errors.Is(err, errContainerReplaced), "container %s could not be inspected before the HUP: "+
+			"%v; no HUP was sent", name, err)
+	}
+	st := dockerStatus(c)
+	switch {
+	case st.State != svcctl.Running:
+		return notSent(false, "container %s is not running (docker: %s); no HUP was sent", name, st.Raw)
+	case st.MainPID != m.PID:
+		return notSent(false, "container %s's main process is now %d, not the identified master %d; no HUP was sent",
+			name, st.MainPID, m.PID)
+	}
+	same := func() error {
+		now, err := d.validate(ctx, r, m.PID, nginxPath)
+		switch {
+		case err != nil && masterExited(r, m.PID):
+			// A zombie master would take the signal and do nothing with it.
+			return syscall.ESRCH
+		case err != nil:
+			return errNotIdentified{err.Error()}
+		case now != m:
+			return errNotIdentified{fmt.Sprintf("main pid %d started at tick %d, not %d", m.PID, now.StartTicks,
+				m.StartTicks)}
+		}
+		return nil
+	}
+	err = d.signal(m.PID, syscall.SIGHUP, same)
+	var mismatch errNotIdentified
+	switch {
+	case err == nil:
+		t.logf("nginx-op: SIGHUP sent to nginx master %d (container %s) by pidfd", m.PID, name)
+		return svcctl.Result{ExitCode: 0}, nil
+	case errors.As(err, &mismatch):
+		return notSent(false, "nginx master %d is no longer the process identified (%s); no HUP was sent", m.PID,
+			mismatch.reason)
+	case errors.Is(err, syscall.ESRCH):
+		return notSent(false, "nginx master %d exited before the HUP; no HUP was sent", m.PID)
+	case errors.Is(err, syscall.ENOSYS):
+		return notSent(false, "sending the HUP needs pidfd_open (Linux 5.3 or later): %v; no HUP was sent", err)
+	case errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES):
+		return notSent(false, "the kernel refused the HUP to nginx master %d: %v; no HUP was sent", m.PID, err)
+	}
+	return notSent(false, "the HUP to nginx master %d could not be sent: %v; no HUP was sent", m.PID, err)
 }
 
 // skipPretest logs why a start of a container that is not running is not

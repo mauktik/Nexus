@@ -974,7 +974,9 @@ func TestDockerOneLaneAndAudit(t *testing.T) {
 }
 
 // nginx-docker-runtime TC-60: Phase gates refuse unshipped docker features with nothing changed
-// Owner WI 3.2. Type: integration. Requirements: FR-12.
+// Owner WI 3.2. Type: integration. Requirements: FR-12. The reload rows
+// (steps 1 to 3) were retired by WI 4.2, which ships reload, the toggles and
+// enabled-site writes in docker mode; the shadow rows stay until WI 5.3.
 func TestDockerPhaseGates(t *testing.T) {
 	r := newHelperRig(t)
 	setIncludeDirUID(t, uint32(os.Getuid()))
@@ -982,9 +984,7 @@ func TestDockerPhaseGates(t *testing.T) {
 	writeTree(t, r.inc, map[string]string{"b.conf.disabled": validSite})
 	r.f.start()
 	before := treeHashes(t, r.inc)
-	const reloadGate = "reload verification is not yet supported with runtime: docker; nothing was changed"
 	const shadowGate = "the shadow test is not yet supported with runtime: docker; nothing was changed"
-	name := func(n string) func(*helperInput) { return func(in *helperInput) { in.Name = n } }
 	sum := func(file string) string {
 		b, err := os.ReadFile(filepath.Join(r.inc, file))
 		if err != nil {
@@ -1003,10 +1003,6 @@ func TestDockerPhaseGates(t *testing.T) {
 		content      []byte
 		want         string
 	}{
-		{"1 reload", actionReload, nil, nil, reloadGate},
-		{"2 enable disabled", actionEnable, name("b"), nil, reloadGate},
-		{"2 disable enabled", actionDisable, name("a"), nil, reloadGate},
-		{"3 update enabled", actionUpdate, update("a", "a.conf"), []byte(validSite + "# b\n"), reloadGate},
 		{"4 add whatIf", actionAdd, func(in *helperInput) {
 			in.Name, in.Create, in.Enabled, in.WhatIf = "c", true, &enabled, true
 		}, []byte(validSite), shadowGate},
@@ -1038,7 +1034,7 @@ func TestDockerPhaseGates(t *testing.T) {
 		t.Errorf("the docker shadow tester (%T) = %v; want the refusal %q", st, err, shadowGate)
 	}
 	t.Run("5 enable enabled", func(t *testing.T) {
-		h := r.run(actionEnable, name("a"), nil)
+		h := r.run(actionEnable, func(in *helperInput) { in.Name = "a" }, nil)
 		if h.res.Error != nil {
 			t.Fatalf("failed %+v", h.res.Error)
 		}

@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -298,6 +299,40 @@ func (f *fakeEngine) unpause() {
 	if hup && cb != nil {
 		cb()
 	}
+}
+
+// hupMaster is the kernel's side of a SIGHUP sent to pid by pidfd from
+// outside the Engine (D-15, test-strategy.md; TC-139), which the tests'
+// recording signal calls once the identity re-check passed. It is not an
+// Engine request: it records nothing and changes neither State nor
+// RestartCount.
+//   - ESRCH, and no onHUP, when the container is not running (stopped,
+//     exited, restarting) or pid is not its State.Pid: there is no such
+//     process to signal;
+//   - while the container is paused the frozen master holds the HUP: onHUP
+//     runs once, on the next unpause, as for the Engine's kill of the same
+//     frozen task (kill-paused.txt, A-52). A second HUP while it is held
+//     coalesces with the first, as a pending standard signal does;
+//   - otherwise onHUP runs at once, before hupMaster returns.
+func (f *fakeEngine) hupMaster(pid int) error {
+	f.mu.Lock()
+	f.settle()
+	c := f.ctr
+	switch {
+	case c == nil || c.pid <= 0 || pid != c.pid || (c.status != "running" && c.status != "paused"):
+		f.mu.Unlock()
+		return syscall.ESRCH
+	case c.status == "paused":
+		c.pendingHUP = true
+		f.mu.Unlock()
+		return nil
+	}
+	cb := f.onHUP
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return nil
 }
 
 // setStatus forces a state the Engine reaches on its own (dead, removing).
@@ -596,7 +631,7 @@ func (f *fakeEngine) route(w http.ResponseWriter, r *http.Request, call fakeEngi
 		ref, op := m[1], m[2]
 		switch {
 		case op == "json" && r.Method == http.MethodGet:
-			f.inspect(w, ref)
+			f.inspect(w, r, call, ref)
 			return
 		case op == "logs" && r.Method == http.MethodGet:
 			f.logs(w, call, ref)
@@ -630,9 +665,22 @@ func (f *fakeEngine) lookup(ref string) *fakeCtr {
 	return nil
 }
 
-func (f *fakeEngine) inspect(w http.ResponseWriter, ref string) {
+func (f *fakeEngine) inspect(w http.ResponseWriter, r *http.Request, call fakeEngineCall, ref string) {
 	f.mu.Lock()
 	f.settle()
+	// An inspect is a read: fail5xx answers 500 and dropAfterEffect closes
+	// the connection with no answer, with no effect either way (TC-71).
+	_, fail := f.fail5xx[f.match(slices.Collect(maps.Keys(f.fail5xx)), call.Path)]
+	drop := f.matches(f.drops, call.Path)
+	if fail || drop {
+		f.mu.Unlock()
+		if drop {
+			f.dropConn(w)
+			return
+		}
+		fakeError(w, http.StatusInternalServerError, "fake Engine: injected failure")
+		return
+	}
 	c := f.lookup(ref)
 	if c == nil {
 		f.mu.Unlock()
