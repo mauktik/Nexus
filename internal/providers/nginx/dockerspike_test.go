@@ -2222,21 +2222,194 @@ func TestSpikeProbeDialAndGoroutineRules(t *testing.T) {
 // nginx-docker-runtime TC-118: The spike probe's join sequence is the one nsjoin_linux.go ships
 // Owner WI 5.1. Type: unit. Requirements: CON-6, NFR-4 (F5, D-13).
 func TestSpikeProbeJoinMatchesShipped(t *testing.T) {
-	t.Skip("not implemented: nginx-docker-runtime TC-118 (WI 5.1)")
+	probe, err := os.ReadFile(filepath.Join(spikeDir(t), "probe", "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shipped, err := os.ReadFile("nsjoin_linux.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Unshare(CLONE_FS)", "Setns(…, CLONE_NEWNS)", "Setns(…, CLONE_NEWNET)", "Setns(…, CLONE_NEWUTS)",
+		"Setns(…, CLONE_NEWIPC)", "Setns(…, CLONE_NEWPID)", "Unshare(CLONE_NEWNS)",
+		`Mount("none", "/", "", MS_REC|MS_PRIVATE, "")`}
+	probeCalls, probeDoc, err := joinCallSequence(probe)
+	if err != nil {
+		t.Fatalf("probe/main.go: %v", err)
+	}
+	shippedCalls, _, err := joinCallSequence(shipped)
+	if err != nil {
+		t.Fatalf("nsjoin_linux.go: %v", err)
+	}
+	for _, p := range joinSequenceProblems(want, shippedCalls) {
+		t.Errorf("nsjoin_linux.go: %s", p)
+	}
+	for _, p := range joinSequenceProblems(shippedCalls, probeCalls) {
+		t.Errorf("probe/main.go differs from nsjoin_linux.go: %s", p)
+	}
+	for _, calls := range [][]string{probeCalls, shippedCalls} {
+		for _, c := range calls {
+			if strings.Contains(c, "CLONE_NEWUSER") || strings.Contains(c, "CLONE_NEWCGROUP") {
+				t.Errorf("the join has %s (CON-5, A-45)", c)
+			}
+		}
+	}
+	if !strings.Contains(strings.Join(strings.Fields(probeDoc), " "), "must stay identical to nsjoin_linux.go") {
+		t.Errorf("the probe's joinContainer doc comment does not say it must stay identical to nsjoin_linux.go:\n%s",
+			probeDoc)
+	}
 
-	// Setup: Both files, parsed with `go/parser` (portable).
-	// Steps:
-	//   1. List, in source order, the `unix.*` calls of the probe's join function and of
-	//     `joinContainer`, with their flag arguments.
-	//   2. Repeat on a planted copy of `joinContainer` without the `CLONE_NEWPID` setns, and on one
-	//     with the IPC and PID setns calls after `Unshare(CLONE_NEWNS)`.
-	// Expected:
-	//   - The two ordered lists are equal: `Unshare(CLONE_FS)`, `Setns(…, CLONE_NEWNS)`, `Setns(…,
-	//     CLONE_NEWNET)`, `Setns(…, CLONE_NEWUTS)`, `Setns(…, CLONE_NEWIPC)`, `Setns(…, CLONE_NEWPID)`,
-	//     `Unshare(CLONE_NEWNS)`, `Mount("none", "/", "", MS_REC|MS_PRIVATE, "")`.
-	//   - Neither list has a `Setns` with `CLONE_NEWUSER` or `CLONE_NEWCGROUP` (CON-5, A-45).
-	//   - Each planted copy is reported, naming the missing or misplaced call.
-	//   - The probe's doc comment says the sequence must stay identical to `nsjoin_linux.go`.
+	// Planted copies of joinContainer: each is reported, naming the call.
+	noPID := plantJoin(t, shipped, func(stmts []ast.Stmt) []ast.Stmt {
+		return slices.DeleteFunc(stmts, func(s ast.Stmt) bool { return joinStmtCall(s) == "Setns(…, CLONE_NEWPID)" })
+	})
+	late := plantJoin(t, shipped, func(stmts []ast.Stmt) []ast.Stmt {
+		var moved, out []ast.Stmt
+		for _, s := range stmts {
+			switch joinStmtCall(s) {
+			case "Setns(…, CLONE_NEWIPC)", "Setns(…, CLONE_NEWPID)":
+				moved = append(moved, s)
+				continue
+			}
+			out = append(out, s)
+			if joinStmtCall(s) == "Unshare(CLONE_NEWNS)" {
+				out = append(out, moved...)
+			}
+		}
+		return out
+	})
+	for name, c := range map[string]struct {
+		src  []byte
+		want []string
+	}{
+		"without the PID setns":                  {noPID, []string{"missing Setns(…, CLONE_NEWPID)"}},
+		"IPC and PID after Unshare(CLONE_NEWNS)": {late, []string{"misplaced Setns(…, CLONE_NEWIPC)", "misplaced Setns(…, CLONE_NEWPID)"}},
+	} {
+		calls, _, err := joinCallSequence(c.src)
+		if err != nil {
+			t.Fatalf("planted copy %s: %v", name, err)
+		}
+		got := strings.Join(joinSequenceProblems(shippedCalls, calls), "\n")
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("planted copy %s: problems %q do not name %q", name, got, w)
+			}
+		}
+	}
+}
+
+// joinCallSequence lists, in source order, the unix.* calls of the
+// joinContainer function in src, each with its arguments: the fd argument
+// of a Setns is "…", and the unix. prefix is dropped. It also returns the
+// function's doc comment.
+func joinCallSequence(src []byte) ([]string, string, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "join.go", src, parser.ParseComments)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "joinContainer" || fn.Body == nil {
+			continue
+		}
+		var calls []string
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if c := joinUnixCall(fset, n); c != "" {
+				calls = append(calls, c)
+			}
+			return true
+		})
+		return calls, fn.Doc.Text(), nil
+	}
+	return nil, "", fmt.Errorf("no joinContainer function")
+}
+
+// joinUnixCall renders n when it is a unix.* call, or is "".
+func joinUnixCall(fset *token.FileSet, n ast.Node) string {
+	c, ok := n.(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	sel, ok := c.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	if x, ok := sel.X.(*ast.Ident); !ok || x.Name != "unix" {
+		return ""
+	}
+	args := make([]string, len(c.Args))
+	for i, a := range c.Args {
+		var buf bytes.Buffer
+		if err := printer.Fprint(&buf, fset, a); err != nil {
+			return err.Error()
+		}
+		args[i] = strings.ReplaceAll(strings.ReplaceAll(buf.String(), "unix.", ""), " | ", "|")
+	}
+	if sel.Sel.Name == "Setns" && len(args) == 2 {
+		args[0] = "…"
+	}
+	return sel.Sel.Name + "(" + strings.Join(args, ", ") + ")"
+}
+
+// joinStmtCall is the first unix.* call in s, rendered as joinUnixCall does.
+func joinStmtCall(s ast.Stmt) string {
+	var call string
+	ast.Inspect(s, func(n ast.Node) bool {
+		if call == "" {
+			call = joinUnixCall(token.NewFileSet(), n)
+		}
+		return call == ""
+	})
+	return call
+}
+
+// joinSequenceProblems compares an ordered call list with the one wanted:
+// each call missing, each call not wanted, and each call at another
+// position.
+func joinSequenceProblems(want, got []string) []string {
+	if slices.Equal(want, got) {
+		return nil
+	}
+	var p []string
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			p = append(p, "missing "+w)
+		}
+	}
+	for _, g := range got {
+		if !slices.Contains(want, g) {
+			p = append(p, "unexpected "+g)
+		}
+	}
+	if len(p) == 0 {
+		for i, g := range got {
+			if j := slices.Index(want, g); j != i {
+				p = append(p, fmt.Sprintf("misplaced %s: call %d, want call %d", g, i+1, j+1))
+			}
+		}
+	}
+	return p
+}
+
+// plantJoin is src with joinContainer's statements edited.
+func plantJoin(t *testing.T, src []byte, edit func([]ast.Stmt) []ast.Stmt) []byte {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "nsjoin_linux.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range f.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "joinContainer" {
+			fn.Body.List = edit(fn.Body.List)
+		}
+	}
+	var buf bytes.Buffer
+	if err := printer.Fprint(&buf, fset, f); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 // nginx-docker-runtime TC-119: The spike probe's pidfd kill sequence is the one dockerexec_linux.go

@@ -410,6 +410,9 @@ else
 		go test -c -trimpath -o "$OUT/detach.test" ./internal/detach
 		go test -c -trimpath -o "$OUT/ops.test" ./internal/ops
 		go test -c -trimpath -o "$OUT/svcctl.test" ./internal/svcctl
+		# The nginx package's T0-root cases (nginx-docker-runtime TC-78).
+		go test -c -trimpath -o "$OUT/nginx.test" ./internal/providers/nginx
+		go build -trimpath -o "$OUT/fakenginx" ./internal/providers/nginx/testdata/fakenginx
 	fi
 	say "building the self-update fixtures ($FIXTURES) into ${FIX#"$ROOT"/}"
 	build_fixtures
@@ -796,6 +799,66 @@ run_parity() {
 		fi
 	done
 }
+# The nginx package's T0-root cases as root (nginx-docker-runtime TC-78,
+# TC-115): the fake-container join and shadow tests, and TestJoinRealContainer
+# against nexus-ngx-join, an official nginx image container in the nested
+# Engine at WI 1.4's pinned tag. Its conf.d holds the image's default site
+# and a marker site on a random 127.0.0.1 port; the test's own negative
+# control proves the host refuses that port. The container is removed after.
+NGINX_JOIN_IMAGE=$(sed -n 's/^IMAGE=//p' internal/providers/nginx/testdata/docker/spike/spike.sh)
+run_nginx_root() {
+	local cname=nexus-ngx-join work=/harness/parity/nginx-join port marker pid host rc i
+	say "waiting for the nested Engine"
+	deadline=$((SECONDS + READY_TIMEOUT))
+	until docker exec "$container" docker info >/dev/null 2>&1; do
+		[ $SECONDS -lt $deadline ] || die "the nested Engine does not answer"
+		sleep 1
+	done
+	port=$((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' \n') % 10000))
+	marker=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+	say "starting $cname ($NGINX_JOIN_IMAGE) in the nested Engine; marker port $port"
+	docker exec -e "IMAGE=$NGINX_JOIN_IMAGE" -e "CNAME=$cname" -e "W=$work" -e "PORT=$port" -e "MARKER=$marker" \
+		"$container" sh -euc '
+		docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull -q "$IMAGE" >/dev/null
+		mkdir -p "$W/conf.d"
+		seed=$(docker create "$IMAGE")
+		docker cp "$seed:/etc/nginx/conf.d/." "$W/conf.d/"
+		docker rm "$seed" >/dev/null
+		printf "server { listen 127.0.0.1:%s; location / { return 200 \"%s\"; } }\n" "$PORT" "$MARKER" \
+			>"$W/conf.d/nexus-join-marker.conf"
+		docker run -d --name "$CNAME" --restart no -v "$W/conf.d:/etc/nginx/conf.d" "$IMAGE" >/dev/null'
+	i=0
+	until [ "$(docker exec "$container" docker inspect -f '{{.State.Running}}' "$cname")" = true ]; do
+		i=$((i + 1))
+		[ $i -le 30 ] || die "$cname not running after 30 s"
+		sleep 1
+	done
+	pid=$(docker exec "$container" docker inspect -f '{{.State.Pid}}' "$cname")
+	host=$(docker exec "$container" docker inspect -f '{{.Config.Hostname}}' "$cname")
+	i=0
+	until docker exec "$container" sh -c "tr '\\000' ' ' </proc/$pid/cmdline | grep -q '^nginx: master process'"; do
+		i=$((i + 1))
+		[ $i -le 30 ] || die "$cname's PID $pid has no nginx master title after 30 s"
+		sleep 1
+	done
+	sleep 1
+	say "nginx T0-root cases as root -> nginx-root.log"
+	set +e
+	docker exec -w /harness/parity/nginx -e NEXUS_TEST_SUPERVISOR=/usr/local/bin/nexusd \
+		-e NEXUS_TEST_FAKENGINX=/harness/parity/nginx/fakenginx -e TMPDIR=/harness-tmp/root \
+		-e "NEXUS_NGINX_JOIN_PID=$pid" -e "NEXUS_NGINX_JOIN_HOSTNAME=$host" -e "NEXUS_NGINX_JOIN_PORT=$port" \
+		-e "NEXUS_NGINX_JOIN_MARKER=$marker" -e NEXUS_NGINX_JOIN_REQUIRED=1 "$container" \
+		/harness/parity/nginx/nginx.test -test.v -test.count=1 -test.timeout=20m -test.run 'Join|FakeContainer|Shadow' \
+		>"$LOGS/nginx-root.log" 2>&1
+	rc=$?
+	set -e
+	docker exec "$container" docker rm -f "$cname" >/dev/null 2>&1 || true
+	say "nginx T0-root cases exited $rc: $(grep -c -- '^--- PASS' "$LOGS/nginx-root.log") PASS, $(grep -c -- '^--- SKIP' "$LOGS/nginx-root.log") SKIP, $(grep -c -- '--- FAIL' "$LOGS/nginx-root.log") FAIL"
+	if [ $rc -ne 0 ]; then
+		tail -n 40 "$LOGS/nginx-root.log" >&2
+		parity_status=$rc
+	fi
+}
 if [ "$PARITY" = 1 ]; then
 	say "copying the parity suites in"
 	docker exec "$container" mkdir -p /harness/parity/detach /harness/parity/ops /harness/logs
@@ -807,6 +870,16 @@ if [ "$PARITY" = 1 ]; then
 	for f in internal/ops/*_test.go; do
 		docker cp "$f" "$container:/harness/parity/ops/${f##*/}"
 	done
+	# The nginx package's T0-root cases: the test binary, fakenginx, the
+	# package's testdata, and nsjoin_linux.go, which TC-118 parses.
+	docker exec "$container" mkdir -p /harness/parity/nginx
+	docker cp "$OUT/nginx.test" "$container:/harness/parity/nginx/nginx.test"
+	docker cp "$OUT/fakenginx" "$container:/harness/parity/nginx/fakenginx"
+	docker cp internal/providers/nginx/testdata "$container:/harness/parity/nginx/testdata"
+	docker cp internal/providers/nginx/nsjoin_linux.go "$container:/harness/parity/nginx/nsjoin_linux.go"
+	# The svcctl fake's -trimpath source path is relative: it resolves from
+	# the working directory, as it does from /harness for integration.test.
+	docker exec "$container" ln -s /harness/src/github.com /harness/parity/nginx/github.com
 	if [ $MODE = openrc ]; then
 		docker exec "$container" adduser -D -H -s /sbin/nologin nexusparity
 	else
@@ -816,6 +889,7 @@ if [ "$PARITY" = 1 ]; then
 		install -d -m 0700 /harness-tmp/root && install -d -o nexusparity -g nexusparity -m 0700 /harness-tmp/nexusparity'
 	run_parity root
 	run_parity nonroot
+	run_nginx_root
 fi
 
 say "running tests"
@@ -854,7 +928,7 @@ say "tests exited $status"
 
 if [ "$PARITY" = 1 ]; then
 	say "checking the parity logs and test.log skips (TC-46)"
-	for f in detach.log ops.log detach-nonroot.log ops-nonroot.log test.log; do
+	for f in detach.log ops.log detach-nonroot.log ops-nonroot.log nginx-root.log test.log; do
 		docker cp "$LOGS/$f" "$container:/harness/logs/$f"
 	done
 	set +e

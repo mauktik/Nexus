@@ -199,6 +199,92 @@ var perInitCases = map[string]map[platform.InitSystem]string{
 	"TestSystemdAvailabilityRefusesSilentDowngrade": {platform.Systemd: "SKIP", platform.OpenRC: "PASS"},
 }
 
+// nginxRootCases are the nginx package's T0-root cases (nginx-docker-runtime
+// TC-78). run.sh runs them as root into nginx-root.log, and each must PASS
+// there: a missing case, a FAIL or a skip for root fails the check, so a
+// requireShadowRoot skip cannot turn a namespace test into a no-op. WI 5.3
+// adds the Phase 5 cases once they stop being stubs (TC-116).
+var nginxRootCases = []string{
+	// WI 5.1: TC-73 to TC-77, TC-ERR32, TC-115 and TC-123.
+	"TestFakeContainerFidelity", "TestJoinContainerRepeated", "TestJoinedProcSelfIsENOENT",
+	"TestJoinsLeaveMountTablesUnchanged", "TestJoinWithoutUnshareFSFails", "TestJoinContainerErrorsNamed",
+	"TestJoinRealContainer", "TestJoinDialOnLockedThreadOnly",
+	// The host shadow tests of shadow_linux_test.go.
+	"TestShadowMatchesLiveAndLeavesHostUnchanged", "TestShadowTreeConstruction", "TestShadowPropagationPrivate",
+	"TestShadowSizeCap", "TestShadowMakesMissingPidDir", "TestShadowChildNeedsOwnNamespace",
+}
+
+// nginxRootProblems checks nginx-root.log's results: no case fails, and
+// every case of nginxRootCases ran and passed.
+func nginxRootProblems(rs []testResult) []string {
+	var p []string
+	for _, r := range rs {
+		if r.verdict == "FAIL" {
+			p = append(p, fmt.Sprintf("nginx-root.log: %s FAIL", r.name))
+		}
+	}
+	for _, name := range nginxRootCases {
+		r, ok := verdictOf(rs, name)
+		switch {
+		case !ok:
+			p = append(p, fmt.Sprintf("nginx-root.log: %s is missing: the nginx T0-root case did not run", name))
+		case r.verdict == "SKIP" && privilegedSkipRE.MatchString(r.reason):
+			p = append(p, fmt.Sprintf("nginx-root.log: %s skipped as root: %s", name, strings.TrimSpace(r.reason)))
+		case r.verdict != "PASS":
+			p = append(p, fmt.Sprintf("nginx-root.log: %s is %s %s, want PASS as root", name, r.verdict,
+				strings.TrimSpace(r.reason)))
+		}
+	}
+	return p
+}
+
+// nginx-docker-runtime TC-78, step 3: the nginx-root.log check fails on a
+// synthetic log with one listed case missing, one FAIL, and one skipped
+// for root, naming the case each time.
+func TestNginxRootCasesChecked(t *testing.T) {
+	line := func(name, verdict, reason string) string {
+		s := "=== RUN   " + name + "\n"
+		if reason != "" {
+			s += "    nsjoin_linux_test.go:1: " + reason + "\n"
+		}
+		return s + "--- " + verdict + ": " + name + " (0.01s)\n"
+	}
+	logOf := func(edit map[string]string) []testResult {
+		var b strings.Builder
+		for _, name := range nginxRootCases {
+			v, ok := edit[name]
+			switch {
+			case !ok:
+				b.WriteString(line(name, "PASS", ""))
+			case v == "FAIL":
+				b.WriteString(line(name, "FAIL", "joinContainer: invalid argument"))
+			case v == "SKIP":
+				b.WriteString(line(name, "SKIP", "needs root: the shadow test makes a mount namespace and mounts in it"))
+			}
+		}
+		path := filepath.Join(t.TempDir(), "nginx-root.log")
+		if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return readResults(t, path)
+	}
+	if p := nginxRootProblems(logOf(nil)); len(p) != 0 {
+		t.Errorf("a log with every case PASS: %v", p)
+	}
+	for _, c := range []struct {
+		name, verdict, want string
+	}{
+		{"TestJoinRealContainer", "missing", "TestJoinRealContainer is missing"},
+		{"TestJoinContainerRepeated", "FAIL", "TestJoinContainerRepeated FAIL"},
+		{"TestFakeContainerFidelity", "SKIP", "TestFakeContainerFidelity skipped as root"},
+	} {
+		got := strings.Join(nginxRootProblems(logOf(map[string]string{c.name: c.verdict})), "\n")
+		if !strings.Contains(got, c.want) {
+			t.Errorf("%s %s: problems %q, want one naming %q", c.name, c.verdict, got, c.want)
+		}
+	}
+}
+
 // nginx-provider TC-46: Parity suites run as root on both harnesses, and
 // gated cases are not silently skipped. run.sh runs this test on its own,
 // after integration.test, with the logs copied to $NEXUS_HARNESS_LOGS.
@@ -250,6 +336,10 @@ func TestParitySuitesRanAsRoot(t *testing.T) {
 				}
 			}
 		}
+	}
+	// The nginx package's T0-root cases as root (nginx-docker-runtime TC-78).
+	for _, p := range nginxRootProblems(readResults(t, filepath.Join(dir, "nginx-root.log"))) {
+		t.Error(p)
 	}
 	// The same suites as an unprivileged user pass too; there the root-only
 	// cases skip with "needs root" (CON-10 is the process backend without
