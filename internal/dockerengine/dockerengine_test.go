@@ -503,6 +503,30 @@ func TestTrackDelivery(t *testing.T) {
 			t.Error("Connected() false after answered requests")
 		}
 	})
+
+	// Step 7 (assigned to WI 2.2): Track's doc comment states when
+	// WroteRequest fires, and why false still means "not delivered".
+	t.Run("doc comment", func(t *testing.T) {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "dockerengine.go", nil, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := strings.Join(strings.Fields(funcDecl(t, f, "Track").Doc.Text()), " ")
+		for _, want := range []string{
+			"WroteRequest fires once the request is written into the transport's buffer, before that buffer is flushed",
+			"go1.26.11 net/http",
+			"nothingWrittenError",
+			"no body or a rewindable one, as every moby request has",
+			"the retry's GetConn clears the flag, so a failed redial reports false",
+			"whose failed flush was not retried, report true",
+			"the safe direction",
+		} {
+			if !strings.Contains(doc, want) {
+				t.Errorf("Track's doc comment does not say %q:\n%s", want, doc)
+			}
+		}
+	})
 }
 
 // nginx-docker-runtime TC-106: dockerengine is a leaf, and the nginx package reaches the Engine

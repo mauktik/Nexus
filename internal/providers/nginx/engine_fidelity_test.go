@@ -539,8 +539,11 @@ func TestEngineErrClassification(t *testing.T) {
 	eng, _ = newEngine(f.socket)
 	raw, cl, d = trackedCall(context.Background(), inspect(eng, "nope"))
 	add("404", f.socket, raw, cl, d)
+	// engineAPI has no ContainerKill (D-15), so the 409 row's kill goes
+	// through the raw moby client, with the same tracked context.
+	fc := mobyClient(t, f.socket)
 	raw, cl, d = trackedCall(context.Background(), func(ctx context.Context) (client.ContainerKillResult, error) {
-		return eng.ContainerKill(ctx, "nginx", client.ContainerKillOptions{Signal: "HUP"})
+		return fc.ContainerKill(ctx, "nginx", client.ContainerKillOptions{Signal: "HUP"})
 	})
 	add("409", f.socket, raw, cl, d)
 	f.start()

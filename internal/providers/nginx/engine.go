@@ -20,6 +20,14 @@ import (
 // engineAPI is the part of the moby client the docker runtime calls. It
 // has no create, remove, pull, rename or update call (OOS-1), so the
 // runtime cannot make or replace a container.
+//
+// It has no ContainerKill either (D-15, CON-4 as amended): docker mode
+// sends no signal through the Engine. Every Engine kill marks the container
+// stopped by hand, so --restart unless-stopped would no longer restart it
+// (A-53). The reload is a SIGHUP the helper sends to the identified master
+// by pidfd. Without the method no code holding an engineAPI can send an
+// Engine kill, and the compiler enforces it. The fake Engine keeps its
+// captured kill answers as fidelity only (TC-22).
 type engineAPI interface {
 	Ping(context.Context, client.PingOptions) (client.PingResult, error)
 	Info(context.Context, client.InfoOptions) (client.SystemInfoResult, error)
@@ -27,7 +35,6 @@ type engineAPI interface {
 	ContainerStart(context.Context, string, client.ContainerStartOptions) (client.ContainerStartResult, error)
 	ContainerStop(context.Context, string, client.ContainerStopOptions) (client.ContainerStopResult, error)
 	ContainerRestart(context.Context, string, client.ContainerRestartOptions) (client.ContainerRestartResult, error)
-	ContainerKill(context.Context, string, client.ContainerKillOptions) (client.ContainerKillResult, error)
 	ContainerLogs(context.Context, string, client.ContainerLogsOptions) (client.ContainerLogsResult, error)
 	ContainerStatPath(context.Context, string, client.ContainerStatPathOptions) (client.ContainerStatPathResult, error)
 	ExecCreate(context.Context, string, client.ExecCreateOptions) (client.ExecCreateResult, error)
