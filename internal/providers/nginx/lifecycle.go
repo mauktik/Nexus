@@ -61,9 +61,13 @@ func (p *Provider) lifecycleBinding(op def.Typed[spec.ServiceActionInput, spec.S
 // admitReload refuses a reload of an nginx that is not running with
 // nginx-not-running (422), before any operation exists: a reload never
 // starts nginx. The helper checks again, because the state can change while
-// the operation waits in the lane.
+// the operation waits in the lane. In docker mode the container's state
+// decides (admitReloadDocker).
 func (p *Provider) admitReload(ctx context.Context, _ spec.ServiceActionInput) error {
 	s := p.Settings()
+	if s.docker() {
+		return p.admitReloadDocker(ctx, s)
+	}
 	ctl, err := p.controller(s)
 	if err != nil {
 		return problem.New(problem.DependencyUnavailable, fmt.Sprintf("nginx needs a supported init system: %v", err)).
@@ -103,6 +107,11 @@ func (e *helperError) with(key string, v any) *helperError {
 func serviceStatus(ctx context.Context, e env, service string) (svcctl.Status, *helperError) {
 	st, err := e.svc.Status(ctx, service)
 	if err != nil {
+		if e.docker != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			// A hung Engine: the read did not complete (TC-ERR19). The host text below is unchanged.
+			return st, failure(problem.DependencyUnavailable, "reading the state of service %s from %s did not "+
+				"complete: %v; nothing was changed", service, e.svc.Init(), err)
+		}
 		return st, failure(problem.DependencyUnavailable, "the state of service %s cannot be read from %s: %v; "+
 			"nothing was changed", service, e.svc.Init(), err)
 	}
@@ -155,6 +164,10 @@ func runStart(ctx context.Context, e env, in helperInput) (any, *helperError) {
 		say(e.out, "nginx-op: %s is already running; nothing to do", service)
 		return serviceResult(false, st, "", nil), nil
 	}
+	if e.docker != nil {
+		skipPretest(e, service, st)
+		return converge(ctx, e, in, svcctl.Start, svcctl.Running, st.State, "")
+	}
 	t, herr := pretest(ctx, e, in)
 	if herr != nil {
 		return nil, herr
@@ -175,6 +188,11 @@ func runStop(ctx context.Context, e env, in helperInput) (any, *helperError) {
 		say(e.out, "nginx-op: %s is already stopped; nothing to do", service)
 		return serviceResult(false, st, "", nil), nil
 	}
+	if e.docker != nil && st.State == svcctl.Failed {
+		// An exited container has nothing to stop: no Engine call (TC-53).
+		say(e.out, "nginx-op: container %s has already exited (%s); nothing to do", service, st.Raw)
+		return serviceResult(false, st, "", nil), nil
+	}
 	return converge(ctx, e, in, svcctl.Stop, svcctl.Stopped, st.State, "")
 }
 
@@ -182,6 +200,18 @@ func runStop(ctx context.Context, e env, in helperInput) (any, *helperError) {
 // never taken down for a configuration it cannot load, and from any state,
 // stopped included, it ends running.
 func runRestart(ctx context.Context, e env, in helperInput) (any, *helperError) {
+	if e.docker != nil {
+		// nginx -t runs only inside the running container: a container that
+		// is not running is started, untested, as start does (OQ-1).
+		st, herr := serviceStatus(ctx, e, in.Settings.Service)
+		if herr != nil {
+			return nil, herr
+		}
+		if st.State != svcctl.Running {
+			skipPretest(e, in.Settings.Service, st)
+			return converge(ctx, e, in, svcctl.Start, svcctl.Running, st.State, "")
+		}
+	}
 	t, herr := pretest(ctx, e, in)
 	if herr != nil {
 		return nil, herr
@@ -210,6 +240,9 @@ func converge(ctx context.Context, e env, in helperInput, action svcctl.Action, 
 	logInit(e, action, res)
 	st, herr := awaitState(ctx, e, in, action, want, res)
 	if herr != nil {
+		if e.docker != nil {
+			herr = withLogTail(ctx, e, herr)
+		}
 		return nil, herr
 	}
 	// A stop of a failed unit that leaves it failed changed nothing.
@@ -224,6 +257,9 @@ func converge(ctx context.Context, e env, in helperInput, action svcctl.Action, 
 // outcome-unknown.
 func awaitState(ctx context.Context, e env, in helperInput, action svcctl.Action, want svcctl.State,
 	res svcctl.Result) (svcctl.Status, *helperError) {
+	if e.docker != nil {
+		return awaitStateDocker(ctx, e, in, action, want, res)
+	}
 	service, timeout := in.Settings.Service, in.Settings.StateTimeout
 	deadline := time.Now().Add(timeout)
 	for {
@@ -314,6 +350,11 @@ func initClause(e env, action svcctl.Action, res svcctl.Result) string {
 // reloaded until the master is identified, and nothing is reloaded until
 // nginx -t passed.
 func runReload(ctx context.Context, e env, in helperInput) (any, *helperError) {
+	if e.docker != nil {
+		if herr := dockerGate(e, "reload"); herr != nil {
+			return nil, herr
+		}
+	}
 	running, m, st, herr := resolveMaster(ctx, e, in)
 	if herr != nil {
 		return nil, herr
@@ -341,9 +382,18 @@ func runReload(ctx context.Context, e env, in helperInput) (any, *helperError) {
 // when nginx is in any state but running; st is the state read. Running
 // with a master that cannot be identified is dependency-unavailable: a
 // definite refusal, since nothing has been done.
+//
+// In docker mode (Data Flow 5 steps 1 and 2) the master is the container's,
+// identified by the docker master policy, and one stateTimeout bounds the
+// whole step: the Status and validate's pin share its context (F10).
 func resolveMaster(ctx context.Context, e env, in helperInput) (running bool, m Master, st svcctl.Status,
 	herr *helperError) {
 	service := in.Settings.Service
+	if e.docker != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, in.Settings.StateTimeout)
+		defer cancel()
+	}
 	st, err := e.svc.Status(ctx, service)
 	if err != nil {
 		return false, Master{}, st, failure(problem.DependencyUnavailable, "the state of service %s cannot be read "+
@@ -351,6 +401,15 @@ func resolveMaster(ctx context.Context, e env, in helperInput) (running bool, m 
 	}
 	if st.State != svcctl.Running {
 		return false, Master{}, st, nil
+	}
+	if e.docker != nil {
+		m, err = e.docker.validate(ctx, e.proc, st.MainPID, in.Nginx)
+		if err != nil {
+			return true, Master{}, st, failure(problem.DependencyUnavailable, "nginx master process could not be "+
+				"identified: %v%s", err, e.docker.restartClause())
+		}
+		say(e.out, "nginx-op: nginx master process %d", m.PID)
+		return true, m, st, nil
 	}
 	m, err = ValidateMaster(e.proc, st.MainPID, in.Nginx)
 	if err != nil {
@@ -370,6 +429,11 @@ func resolveMaster(ctx context.Context, e env, in helperInput) (running bool, m 
 // is not known. A tool that never started (svcctl.ErrNotStarted) sent
 // nothing and is dependency-unavailable, the one slug the callers read as
 // "no reload was sent"; a tool that started and died is a sent reload.
+//
+// In docker mode the reload is dockerEnv.reload's SIGHUP by pidfd (D-15):
+// the kernel accepted it, or nothing was sent. A container replaced before
+// the HUP is outcome-unknown: nothing was reloaded, but the container that
+// runs now started after the change being reloaded.
 func reloadAndVerify(ctx context.Context, e env, in helperInput, m Master) (spec.ReloadObservation, *helperError) {
 	service := in.Settings.Service
 	before, err := Observe(e.proc, m)
@@ -385,12 +449,24 @@ func reloadAndVerify(ctx context.Context, e env, in helperInput, m Master) (spec
 			"observed: %v; no reload was sent", err)
 	}
 	say(e.out, "nginx-op: reload %s through %s (workers %v)", service, e.svc.Init(), workerPIDs(before.Workers))
-	res, err := e.svc.Do(ctx, svcctl.Reload, service)
+	var res svcctl.Result
+	if e.docker != nil {
+		res, err = e.docker.reload(ctx, e.proc, m, in.Nginx)
+	} else {
+		res, err = e.svc.Do(ctx, svcctl.Reload, service)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 			return spec.ReloadObservation{}, failure(problem.OutcomeUnknown, "the reload through %s did not "+
 				"complete: %v; whether nginx applied the configuration is unknown", e.svc.Init(), err)
+		case errors.Is(err, errContainerReplaced):
+			// No HUP was sent, but the container that runs now started after
+			// any change before this reload, so it may run that change: a
+			// rollback cannot be proven by the files alone (FR-5).
+			return spec.ReloadObservation{}, failure(problem.OutcomeUnknown, "the reload through %s could not "+
+				"run: %v; nothing was reloaded, and the container that replaced it runs the configuration it "+
+				"started with", e.svc.Init(), err)
 		case errors.Is(err, svcctl.ErrNotStarted):
 			return spec.ReloadObservation{}, failure(problem.DependencyUnavailable, "the reload through %s could "+
 				"not run: %v; nothing was reloaded", e.svc.Init(), err)

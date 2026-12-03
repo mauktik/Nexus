@@ -77,7 +77,26 @@ type helperInput struct {
 	IfMatch string `json:"ifMatch,omitempty"` // update: the current SHA-256, or none
 	Enabled *bool  `json:"enabled,omitempty"` // The state of a site the write creates
 	WhatIf  bool   `json:"whatIf,omitempty"`  // Test on a shadow copy only
+	// Docker mode only. Each is omitted in host mode, so a host input.json
+	// keeps exactly the pre-feature members (NFR-1), and an input without
+	// runtime is host (FR-14).
+	Runtime      string          `json:"runtime,omitempty"`
+	Container    *containerInput `json:"container,omitempty"`
+	DockerSocket string          `json:"dockerSocket,omitempty"` // providers.docker.socket when prepared
 }
+
+// containerInput is the nginx container of a docker-mode operation:
+// its name, one leading "/" stripped, and the paths inside it.
+type containerInput struct {
+	Name       string `json:"name"`
+	IncludeDir string `json:"includeDir"`
+	Nginx      string `json:"nginx"`
+}
+
+// dockerActionPrefix starts input.json's action in docker mode, so a helper
+// that predates the docker runtime refuses the operation as an unknown
+// action, with nothing changed, rather than running it on the host (A-23).
+const dockerActionPrefix = "docker:"
 
 // helperResult is result.json: the action's result, or the problem it
 // failed with. The helper always writes one or the other.

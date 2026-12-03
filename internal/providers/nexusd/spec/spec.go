@@ -369,6 +369,11 @@ var ConfigDenyList = []ConfigDeny{
 	// reboot on; switching it off stays settable.
 	{Key: "providers.services.reboot.enabled", Value: "true", Reason: "the reboot is switched on only by editing " +
 		"the file on the host"},
+	// nginx-docker-runtime FR-16.
+	{Key: "providers.nginx.runtime", Reason: "it switches what root starts, stops and reloads as nginx and runs " +
+		"nginx -t in, the host's service or a container; it changes only by editing the file"},
+	{Key: "providers.nginx.container", Subtree: true, Reason: "it names the container root starts, stops and " +
+		"reloads and runs the nginx binary in, and paths inside it; it changes only by editing the file"},
 }
 
 // LockoutKeyPrefixes are the key prefixes whose change may lock the client

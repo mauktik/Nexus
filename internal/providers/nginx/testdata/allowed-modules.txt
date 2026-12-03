@@ -19,3 +19,22 @@ golang.org/x/sync
 golang.org/x/sys
 golang.org/x/term
 golang.org/x/time
+# The moby/moby/client v0.6.2 closure: the docker runtime's Engine client (nginx-docker-runtime CON-3, WI 2.1). Not a new dependency of the module: the docker provider already requires it.
+github.com/containerd/errdefs
+github.com/containerd/errdefs/pkg
+github.com/distribution/reference
+github.com/docker/go-connections
+github.com/docker/go-units
+github.com/felixge/httpsnoop
+github.com/go-logr/logr
+github.com/go-logr/stdr
+github.com/moby/docker-image-spec
+github.com/moby/moby/api
+github.com/moby/moby/client
+github.com/opencontainers/go-digest
+github.com/opencontainers/image-spec
+go.opentelemetry.io/auto/sdk
+go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp
+go.opentelemetry.io/otel
+go.opentelemetry.io/otel/metric
+go.opentelemetry.io/otel/trace

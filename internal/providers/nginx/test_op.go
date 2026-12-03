@@ -36,6 +36,11 @@ func (p *Provider) testBinding() provider.Binding {
 // result with Valid false; only a test that could not run or did not finish
 // fails the operation, with dependency-unavailable.
 func runTest(ctx context.Context, e env, in helperInput) (any, *helperError) {
+	if e.docker != nil {
+		if herr := requireRunning(ctx, e, in, true); herr != nil {
+			return nil, herr
+		}
+	}
 	say(e.out, "nginx-op: running %s -t", in.Nginx)
 	t, err := e.nginx.Test(ctx)
 	if err != nil {

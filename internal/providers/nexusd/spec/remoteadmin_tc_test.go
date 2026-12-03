@@ -587,6 +587,8 @@ func TestTCRA68_TheDenyListKeysExistInTheSchemaAndTheTableHolds(t *testing.T) {
 	want = append(want, entry{"audit.retentionDays", "", false}, entry{"auth.failureLimitPerMinute", "", false})
 	// services-provider A-19: the reboot is switched on only on the host.
 	want = append(want, entry{"providers.services.reboot.enabled", "true", false})
+	// nginx-docker-runtime FR-16: what nginx runs in, and the container.
+	want = append(want, entry{"providers.nginx.runtime", "", false}, entry{"providers.nginx.container", "", true})
 	own := func(i int) bool { return i < 3 || i >= 3+len(paths) }
 	var got []entry
 	for i, d := range spec.ConfigDenyList {
@@ -632,10 +634,52 @@ func TestTCRA68_TheDenyListKeysExistInTheSchemaAndTheTableHolds(t *testing.T) {
 	if !slices.Equal(remainder, settable) {
 		t.Errorf("settable string keys %q, want exactly %q", remainder, settable)
 	}
-	if strs != len(paths)+len(settable) {
-		t.Errorf("%d string keys in the schema, want %d (the nine denied and the two settable)", strs,
-			len(paths)+len(settable))
+	// nginx-docker-runtime: providers.nginx.runtime and the three
+	// providers.nginx.container keys, all denied.
+	const nginxDocker = 4
+	if strs != len(paths)+len(settable)+nginxDocker {
+		t.Errorf("%d string keys in the schema, want %d (the nine denied, the two settable and the four "+
+			"nginx-docker-runtime keys)", strs, len(paths)+len(settable)+nginxDocker)
 	}
+
+	// nginx-docker-runtime TC-4: classified as config set classifies an
+	// assignment (deniedChange in internal/providers/nexusd).
+	t.Run("DockerRuntimeKeysDenied", func(t *testing.T) {
+		deny := func(key string) (spec.ConfigDeny, bool) {
+			for _, d := range spec.ConfigDenyList {
+				if (key == d.Key || d.Subtree && strings.HasPrefix(key, d.Key+".")) && d.Value == "" {
+					return d, true
+				}
+			}
+			return spec.ConfigDeny{}, false
+		}
+		reasons := map[string]string{}
+		for _, key := range []string{"providers.nginx.runtime", "providers.nginx.container.name",
+			"providers.nginx.container.includeDir", "providers.nginx.container.nginx"} {
+			d, ok := deny(key)
+			if !ok {
+				t.Errorf("%s is not denied", key)
+				continue
+			}
+			reasons[d.Key] = d.Reason
+		}
+		if d, ok := deny("providers.nginx.includeDir"); !ok || d.Key != "providers.nginx.includeDir" || d.Reason != pathReason {
+			t.Errorf("providers.nginx.includeDir: %+v %v, want its own entry with the path reason", d, ok)
+		}
+		run, ctr := reasons["providers.nginx.runtime"], reasons["providers.nginx.container"]
+		if run == "" || ctr == "" || run == ctr {
+			t.Errorf("runtime reason %q and container reason %q: want two non-empty, different reasons", run, ctr)
+		}
+		n := len(spec.ConfigDenyList)
+		for i, d := range spec.ConfigDenyList[:n-2] {
+			if d.Reason == run || d.Reason == ctr {
+				t.Errorf("deny-list entry %d (%s) shares its reason with a nginx-docker-runtime entry", i, d.Key)
+			}
+		}
+		if n < 3 || spec.ConfigDenyList[n-3].Key != "providers.services.reboot.enabled" {
+			t.Error("the nginx-docker-runtime entries are not right after the services entry")
+		}
+	})
 
 	// listen is refused as a list (OOS-3), not by the deny-list.
 	if slices.ContainsFunc(spec.ConfigDenyList, func(d spec.ConfigDeny) bool { return d.Key == "listen" }) {

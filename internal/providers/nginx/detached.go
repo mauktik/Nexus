@@ -62,7 +62,10 @@ func (p *Provider) opDir(id string) (string, error) {
 // prepare writes input.json for action, with in's action fields, the
 // settings in force, the init system and the nginx binary, and returns the
 // helper's spec. The argv is nexusd's absolute path and fixed words: no
-// shell and nothing from the request.
+// shell and nothing from the request. In docker mode input.json also names
+// the container and the Docker socket, read now, its init system is
+// "docker", its nginx the container's, and its action has the docker prefix
+// a helper without the docker runtime refuses (A-23).
 func (p *Provider) prepare(action string, in helperInput, r *provider.Run) (detach.Spec, error) {
 	dir, err := p.opDir(r.ID())
 	if err != nil {
@@ -74,7 +77,13 @@ func (p *Provider) prepare(action string, in helperInput, r *provider.Run) (deta
 	}
 	s := p.Settings()
 	in.OperationID, in.Action = r.ID(), action
-	in.Settings, in.InitSystem, in.Nginx = snapshot(s), string(p.plat.Init), p.nginx
+	in.Settings, in.InitSystem, in.Nginx = snapshot(s), string(p.plat.Init), p.nginxPath(s)
+	if s.docker() {
+		in.Action, in.Runtime, in.InitSystem = dockerActionPrefix+action, RuntimeDocker, string(dockerInit)
+		in.Container = &containerInput{Name: containerName(s.Container.Name), IncludeDir: s.Container.IncludeDir,
+			Nginx: s.Container.Nginx}
+		in.DockerSocket = p.dockerSocket()
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return detach.Spec{}, fmt.Errorf("nginx: create %s: %w", dir, err)
 	}

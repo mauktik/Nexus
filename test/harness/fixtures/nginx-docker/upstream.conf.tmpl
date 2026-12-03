@@ -1,0 +1,10 @@
+# nginx-docker-runtime T1 upstream site (test/integration/nginx_docker_test.go
+# renders @PORT@ and @UPSTREAM@): proxy_pass names the upstream by container
+# name, which only Docker's embedded DNS on nexus-ngx-net resolves, so nginx
+# -t passes only in the container's network namespace (OQ-3, A-29).
+server {
+	listen @PORT@;
+	location / {
+		proxy_pass http://@UPSTREAM@:8080;
+	}
+}

@@ -23,9 +23,16 @@ type Settings config.NginxConfig
 
 // effectiveSettings resolves an empty IncludeDir by the host's OS. Only the
 // platform.OS ID decides, never the init system: Debian booted with OpenRC
-// still has Debian's nginx package layout.
+// still has Debian's nginx package layout. In docker mode the host's
+// packages say nothing about the container, so there is no distribution
+// default (validation requires includeDir), and the service is the
+// container's name.
 func effectiveSettings(c config.NginxConfig, os platform.OS) Settings {
 	s := Settings(c)
+	if s.docker() {
+		s.Service = containerName(s.Container.Name)
+		return s
+	}
 	if s.IncludeDir == "" {
 		s.IncludeDir = DefaultIncludeDir
 		if os.IsAlpine() {

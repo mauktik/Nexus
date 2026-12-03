@@ -99,6 +99,11 @@ docs-check:
 # step, a missing key or a key readable by anyone but its owner stops the
 # build before any tarball is written. Only the nexusd tarball is signed: it
 # is the one a daemon installs through the update verbs (A-37).
+# The base-commit checks of the nginx docker runtime (nginx-docker-runtime
+# CR-16) skip where git or the base commit is missing; a release must not
+# ship on a check that never ran, so there they fail. Target-specific, so it
+# reaches the check prerequisite and no other target.
+release: export NEXUS_REQUIRE_GIT_BASE = 1
 release: release-version release-key-check check build-release
 	rm -rf $(RELEASE_DIR) $(STAGE_DIR)
 	mkdir -p $(RELEASE_DIR) $(STAGE_DIR)

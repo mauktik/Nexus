@@ -1,0 +1,24 @@
+# host-kind: real-host
+# kernel: 6.8
+# engine: 29.2
+# runc: 1.3
+# image-digest: nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
+# date: 2026-12-01
+# command: readlink, tr, awk and cat of host /proc/4242; docker inspect nginx
+pid=4242
+exe=/usr/sbin/nginx
+ns_pid=pid:[4026539001]
+ns_mnt=mnt:[4026539002]
+ns_net=net:[4026539003]
+ns_uts=uts:[4026539004]
+ns_ipc=ipc:[4026539005]
+host_ns_pid=pid:[4026531836]
+cmdline=nginx: master process nginx -g daemon off;
+uid=0 0 0 0
+cap_bnd=00000000a80425fb
+cap_eff=00000000a80425fb
+cap_last=40
+cgroup=0::/docker/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+apparmor=docker-default (enforce)
+apparmor_profile=docker-default
+process_label=

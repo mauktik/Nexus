@@ -142,6 +142,28 @@ providers:
     stateTimeout: 30s          # How long start, stop or restart may take to reach the commanded state
     reloadVerifyTimeout: 15s   # How long nginx may take to show it loaded the new configuration after a reload
     maxConfigBytes: 262144     # Largest site file read or written (256 KiB); at most limits.maxBodyBytes
+    runtime: host              # host (the init-system service) or docker (one container, through providers.docker.socket)
+    container:                 # Read only with runtime: docker
+      name: ""                 # The nginx container's name or ID; required with runtime: docker
+      includeDir: ""           # Where includeDir is bind-mounted inside the container: absolute; required with runtime: docker
+      nginx: /usr/sbin/nginx   # The nginx binary inside the container: absolute
+  # For nginx run as one standalone Docker container instead, set the keys
+  # of the example below (placeholders: use your container's name and
+  # directories). The container must bind-mount includeDir, the host side,
+  # at container.includeDir; nexusd reaches the Docker Engine at
+  # providers.docker.socket and runs nginx -t inside the container. Keep
+  # stateTimeout at 2s or more. See "Running nginx in Docker" in
+  # docs/nginx.md.
+  # docker example: begin
+  # nginx:
+  #   enabled: true
+  #   includeDir: /srv/nginx/conf.d
+  #   runtime: docker
+  #   container:
+  #     name: nginx
+  #     includeDir: /etc/nginx/conf.d
+  #     nginx: /usr/sbin/nginx
+  # docker example: end
   # nexusd itself: get and validate-config read it (nexusd:read); reload,
   # restart, update and rollback change it and require nexusd:admin, which is
   # root-equivalent. With nexusd:admin a client can also add, list and remove

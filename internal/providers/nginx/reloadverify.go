@@ -118,16 +118,58 @@ type Generation struct {
 // systemd's sandboxing options put nexusd, and may put an nginx unit, in a
 // private one. The error's text is the reason,
 // which the caller puts in the dependency-unavailable detail.
+//
+// It is validateMaster with hostMasterPolicy; its signature is kept (D-5).
 func ValidateMaster(r ProcReader, pid int, nginxPath string) (Master, error) {
+	return validateMaster(context.Background(), r, pid, nginxPath, hostMasterPolicy)
+}
+
+// masterPolicy is what differs between the host's master and a container's
+// (FR-9): where the PID comes from, which PID namespace the master must be
+// in, and why a master in another one, or not run by root, is refused.
+type masterPolicy struct {
+	// noPID starts the refusal of a pid that is not positive, followed by
+	// " (<pid>)".
+	noPID string
+	// wantNS is the PID namespace the master must be in and whose it is
+	// ("pid 1's"). It takes ctx because the docker policy's first call
+	// inspects the container (F7); the host policy ignores ctx.
+	wantNS func(ctx context.Context, r ProcReader) (ns, whose string, err error)
+	// uidWhy and nsWhy end the refusal of a master that is not run by root
+	// and of one in another PID namespace.
+	uidWhy, nsWhy string
+}
+
+// hostMasterPolicy is ValidateMaster's: the init system's main PID, in PID
+// 1's PID namespace. Its messages are the ones ValidateMaster always gave.
+var hostMasterPolicy = masterPolicy{
+	noPID:  "the init system reports no main pid",
+	wantNS: hostWantNS,
+	uidWhy: "it is not the master the init system started",
+	nsWhy:  "it is not the master the init system started",
+}
+
+func hostWantNS(_ context.Context, r ProcReader) (string, string, error) {
+	ns, err := r.PIDNamespace(1)
+	if err != nil {
+		return "", "", fmt.Errorf("cannot read the PID namespace of pid 1: %w", err)
+	}
+	return ns, "pid 1's", nil
+}
+
+// validateMaster is ValidateMaster's check under policy p: the exe, the
+// title, the real uid and then the PID namespace, which it compares with
+// p.wantNS's.
+func validateMaster(ctx context.Context, r ProcReader, pid int, nginxPath string, p masterPolicy) (Master, error) {
 	if pid <= 0 {
-		return Master{}, fmt.Errorf("the init system reports no main pid (%d)", pid)
+		return Master{}, fmt.Errorf("%s (%d)", p.noPID, pid)
 	}
 	snap, err := r.Snapshot()
 	if err != nil {
 		return Master{}, fmt.Errorf("cannot read /proc: %w", err)
 	}
-	p, ok := snap[pid]
-	if !ok || p.ended() {
+	proc, ok := snap[pid]
+	if !ok || proc.ended() {
 		return Master{}, fmt.Errorf("main pid %d is gone", pid)
 	}
 	exe, err := r.Exe(pid)
@@ -140,8 +182,8 @@ func ValidateMaster(r ProcReader, pid int, nginxPath string) (Master, error) {
 	if exe != nginxPath && exe != nginxPath+exeDeletedSuffix {
 		return Master{}, fmt.Errorf("the exe of main pid %d is %q, not %q", pid, exe, nginxPath)
 	}
-	if !strings.HasPrefix(p.Title, masterTitlePrefix) {
-		return Master{}, fmt.Errorf("the title of main pid %d is %q, not an nginx master process", pid, p.Title)
+	if !strings.HasPrefix(proc.Title, masterTitlePrefix) {
+		return Master{}, fmt.Errorf("the title of main pid %d is %q, not an nginx master process", pid, proc.Title)
 	}
 	uid, err := r.RealUID(pid)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -151,8 +193,8 @@ func ValidateMaster(r ProcReader, pid int, nginxPath string) (Master, error) {
 		return Master{}, fmt.Errorf("cannot read the uid of main pid %d: %w", pid, err)
 	}
 	if uid != managedUID {
-		return Master{}, fmt.Errorf("main pid %d runs as uid %d, not uid %d (root): it is not the master the "+
-			"init system started", pid, uid, managedUID)
+		return Master{}, fmt.Errorf("main pid %d runs as uid %d, not uid %d (root): %s", pid, uid, managedUID,
+			p.uidWhy)
 	}
 	ns, err := r.PIDNamespace(pid)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -161,15 +203,15 @@ func ValidateMaster(r ProcReader, pid int, nginxPath string) (Master, error) {
 	if err != nil {
 		return Master{}, fmt.Errorf("cannot read the PID namespace of main pid %d: %w", pid, err)
 	}
-	initNS, err := r.PIDNamespace(1)
+	want, whose, err := p.wantNS(ctx, r)
 	if err != nil {
-		return Master{}, fmt.Errorf("cannot read the PID namespace of pid 1: %w", err)
+		return Master{}, err
 	}
-	if ns != initNS {
-		return Master{}, fmt.Errorf("main pid %d is in PID namespace %s, not pid 1's %s: it is not the master "+
-			"the init system started", pid, ns, initNS)
+	if ns != want {
+		return Master{}, fmt.Errorf("main pid %d is in PID namespace %s, not %s %s: %s", pid, ns, whose, want,
+			p.nsWhy)
 	}
-	return Master{PID: pid, StartTicks: p.StartTicks}, nil
+	return Master{PID: pid, StartTicks: proc.StartTicks}, nil
 }
 
 // masterAlive reports whether m is in snap with its recorded start time.

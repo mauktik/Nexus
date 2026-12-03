@@ -9,13 +9,12 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 
+	"github.com/mauktik/nexus/internal/dockerengine"
 	"github.com/mauktik/nexus/internal/problem"
 	"github.com/mauktik/nexus/internal/providers/docker/spec"
 )
@@ -25,42 +24,14 @@ import (
 // (NFR-3). Image pull and log follow are exempt.
 const DefaultCallTimeout = 30 * time.Second
 
-// socketKey is the configuration key named by a socket error.
-const socketKey = "providers.docker.socket"
-
 // checkSocket accepts only the absolute path of a Unix socket on this host
-// (CON-6): never a TCP address, an http URL or a relative path, so the
-// Docker API is never reached over the network.
-func checkSocket(socket string) error {
-	switch {
-	case socket == "":
-		return fmt.Errorf("%s: is required", socketKey)
-	case strings.Contains(socket, "://"):
-		return fmt.Errorf("%s: must be the absolute path of the Docker Engine's Unix socket, not a URL; got %q",
-			socketKey, socket)
-	case !filepath.IsAbs(socket):
-		return fmt.Errorf("%s: must be the absolute path of the Docker Engine's Unix socket; got %q", socketKey, socket)
-	case strings.ContainsRune(socket, 0):
-		return fmt.Errorf("%s: must not contain a NUL byte", socketKey)
-	}
-	return nil
-}
+// (CON-6). The construction is shared with the nginx provider's docker
+// runtime (nginx-docker-runtime CON-3, D-11).
+func checkSocket(socket string) error { return dockerengine.CheckSocket(socket) }
 
-// newClient returns an Engine API client for the Unix socket. moby/client
-// negotiates the API version on its first request by default
-// (client_options.go: WithAPIVersionNegotiation is deprecated as a no-op in
-// v0.6.2), and no fixed version is set, so it works with any daemon at or
-// above client.MinAPIVersion. It does not connect until the first call.
-func newClient(socket string) (*client.Client, error) {
-	if err := checkSocket(socket); err != nil {
-		return nil, err
-	}
-	c, err := client.New(client.WithHost("unix://" + filepath.Clean(socket)))
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", socketKey, err)
-	}
-	return c, nil
-}
+// newClient returns an Engine API client for the Unix socket. It does not
+// connect until the first call.
+func newClient(socket string) (*client.Client, error) { return dockerengine.NewClient(socket) }
 
 // callCtx bounds one non-streaming Engine call by the call timeout.
 func (p *Provider) callCtx(ctx context.Context) (context.Context, context.CancelFunc) {

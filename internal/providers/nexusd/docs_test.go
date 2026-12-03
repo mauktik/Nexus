@@ -133,9 +133,10 @@ func TestTCRA90_TheDocsCarryTheDenyListTheRecoveryAnchorAndThe(t *testing.T) {
 		}
 	}
 	// The fourteen of FR-12, plus services-provider's
-	// providers.services.reboot.enabled=true (A-19).
-	if len(spec.ConfigDenyList) != 15 {
-		t.Errorf("spec.ConfigDenyList has %d entries, want the fourteen of FR-12 and services-provider's one", len(spec.ConfigDenyList))
+	// providers.services.reboot.enabled=true (A-19) and nginx-docker-runtime's
+	// providers.nginx.runtime and providers.nginx.container (FR-16).
+	if len(spec.ConfigDenyList) != 17 {
+		t.Errorf("spec.ConfigDenyList has %d entries, want the fourteen of FR-12, services-provider's one and nginx-docker-runtime's two", len(spec.ConfigDenyList))
 	}
 	for _, d := range spec.ConfigDenyList {
 		key := "`" + d.Key + "`"
@@ -351,6 +352,20 @@ func TestTCRA92_TheShippedDefaultYAMLGainsCommentsOnly(t *testing.T) {
 		}
 		maps.DeleteFunc(nowPaths, func(k string, _ bool) bool {
 			return k == "providers."+name || strings.HasPrefix(k, "providers."+name+".")
+		})
+	}
+	// Likewise providers.nginx.runtime and providers.nginx.container
+	// (nginx-docker-runtime WI 1.1).
+	for _, name := range []string{"runtime", "container"} {
+		if m, ok := nowV.(map[string]any); ok {
+			if p, ok := m["providers"].(map[string]any); ok {
+				if n, ok := p["nginx"].(map[string]any); ok {
+					delete(n, name)
+				}
+			}
+		}
+		maps.DeleteFunc(nowPaths, func(k string, _ bool) bool {
+			return k == "providers.nginx."+name || strings.HasPrefix(k, "providers.nginx."+name+".")
 		})
 	}
 	if !reflect.DeepEqual(baseV, nowV) {

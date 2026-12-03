@@ -7,6 +7,7 @@ package nginx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -67,13 +68,41 @@ var shadowExe = "/proc/self/exe"
 // errTooLarge marks a shadow tmpfs that ran out of room.
 var errTooLarge = errors.New("includeDir too large to shadow")
 
-// shadowInput is shadow.json.
+// shadowInput is shadow.json. Docker is set only by the docker shadow
+// (D-13): its child joins the container instead of making a mount namespace
+// of its own, and IncludeDir is then the host side of the container's
+// include directory.
 type shadowInput struct {
-	IncludeDir string `json:"includeDir"`
-	Nginx      string `json:"nginx"`
-	Name       string `json:"name"`      // The candidate's presented name
-	SizeBytes  int64  `json:"sizeBytes"` // The tmpfs size
+	IncludeDir string             `json:"includeDir"`
+	Nginx      string             `json:"nginx"`
+	Name       string             `json:"name"`      // The candidate's presented name
+	SizeBytes  int64              `json:"sizeBytes"` // The tmpfs size
+	Docker     *dockerShadowInput `json:"docker,omitempty"`
 }
+
+// dockerShadowInput is shadow.json's docker member: what the docker shadow
+// child needs besides the host fields (Data Flow 6 step 1).
+type dockerShadowInput struct {
+	ContainerIncludeDir string   `json:"containerIncludeDir"`
+	CapBnd              uint64   `json:"capBnd"`             // The container master's CapBnd
+	CapLast             int      `json:"capLast"`            // /proc/sys/kernel/cap_last_cap
+	Cgroups             []string `json:"cgroups"`            // The selected /proc/<pid>/cgroup lines; fd 9 + i is line i's directory
+	AppArmor            string   `json:"appArmor,omitempty"` // The container's AppArmorProfile; "" applies none
+}
+
+// The docker shadow child's descriptors besides the status pipe (Data Flow 6
+// step 3): the container's mount, network, UTS, IPC and PID namespaces at
+// fds 4 to 8, then one directory per cgroups line from fd 9.
+const (
+	shadowNSFd     = 4
+	shadowCgroupFd = 9
+)
+
+// Bounds of shadow.json's docker member.
+const (
+	shadowMaxCgroups  = 16
+	shadowMaxAppArmor = 255
+)
 
 // shadowBin is the ShadowTester of an operation: it runs the child from
 // exe, staging its files in the operation's directory dir. One helper runs
@@ -116,7 +145,7 @@ func (s shadowBin) Test(ctx context.Context, presentedName, candidatePath string
 			say(s.log, "nginx-op: shadow test: %v", err)
 		}
 	}()
-	if err := s.stage(presentedName, candidatePath); err != nil {
+	if err := s.stage(presentedName, candidatePath, nil); err != nil {
 		return TestOutput{}, err
 	}
 	// The shadow keeps the host's /run, so the pid directory a live test
@@ -125,8 +154,9 @@ func (s shadowBin) Test(ctx context.Context, presentedName, candidatePath string
 	return s.run(ctx)
 }
 
-// stage creates the empty mountpoint, the candidate's copy and shadow.json.
-func (s shadowBin) stage(presentedName, candidatePath string) error {
+// stage creates the empty mountpoint, the candidate's copy and shadow.json,
+// with docker as its docker member (nil in host mode).
+func (s shadowBin) stage(presentedName, candidatePath string, docker *dockerShadowInput) error {
 	if err := os.Mkdir(filepath.Join(s.dir, shadowDirName), 0o700); err != nil {
 		return fmt.Errorf("shadow test: %w", err)
 	}
@@ -134,7 +164,7 @@ func (s shadowBin) stage(presentedName, candidatePath string) error {
 		return err
 	}
 	return writeJSONAtomic(s.dir, shadowInputFile, shadowInput{IncludeDir: s.includeDir, Nginx: s.nginx,
-		Name: presentedName, SizeBytes: shadowSizeCap})
+		Name: presentedName, SizeBytes: shadowSizeCap, Docker: docker})
 }
 
 // copyCandidate copies the regular file src, opened without following a
@@ -200,13 +230,22 @@ func (s shadowBin) run(ctx context.Context) (TestOutput, error) {
 		return TestOutput{}, fmt.Errorf("the shadow test could not start: %v", err)
 	}
 	werr := cmd.Wait()
+	return shadowVerdict(ctx, bounded, cmd, werr, r, out, s.testTimeout)
+}
+
+// shadowVerdict is the shared tail of a shadow test, host or docker: once
+// the child was waited for (werr), it reads the child's status lines from r
+// and gives the verdict. A last line "exec", then the child's exit code, is
+// nginx's verdict; anything else is a test that could not run.
+func shadowVerdict(ctx, bounded context.Context, cmd *exec.Cmd, werr error, r io.Reader, out *capWriter,
+	testTimeout time.Duration) (TestOutput, error) {
 	status, rerr := io.ReadAll(io.LimitReader(r, shadowStatusCap))
 	kind, detail := lastStatus(status)
 	switch {
 	case ctx.Err() != nil:
 		return TestOutput{}, fmt.Errorf("the shadow test was stopped: %w", ctx.Err())
 	case bounded.Err() != nil:
-		return TestOutput{}, fmt.Errorf("the shadow nginx -t did not finish within %s", s.testTimeout)
+		return TestOutput{}, fmt.Errorf("the shadow nginx -t did not finish within %s", testTimeout)
 	case rerr != nil:
 		return TestOutput{}, fmt.Errorf("the shadow test's status cannot be read: %v", rerr)
 	case kind == shadowTooLarge:
@@ -268,9 +307,11 @@ func sizeText(n int64) string {
 }
 
 // shadowChild is `nexusd nginx-op shadow-test --dir D`, the shadow test's
-// child. It runs only as the helper starts it: in a mount namespace of its
-// own, with the status pipe on fd 3. It returns only when it failed before
-// nginx ran; otherwise nginx -t replaced it.
+// child. It runs only as the helper starts it, with the status pipe on fd 3.
+// In host mode it runs in a mount namespace of its own and returns only when
+// it failed before nginx ran; otherwise nginx -t replaced it. In docker mode
+// (shadow.json has docker; D-13) it forks nginx -t into the container and
+// returns nginx's exit code (Data Flow 6 step 4).
 func shadowChild(dir string, stderr io.Writer) int {
 	var st unix.Stat_t
 	if err := unix.Fstat(shadowStatusFd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFIFO {
@@ -280,16 +321,51 @@ func shadowChild(dir string, stderr io.Writer) int {
 	}
 	syscall.CloseOnExec(shadowStatusFd)
 	status := os.NewFile(shadowStatusFd, "shadow-status")
-	err := shadowExecNginx(dir, status)
+	var err error
+	if dockerShadowRequested(dir) {
+		var code int
+		code, err = shadowExecNginxDocker(dir, status)
+		if err == nil || errors.Is(err, errShadowStopped) {
+			// nginx's own exit code, or a guarded stop whose last status
+			// line runNginxChild wrote. Nothing is written on stderr after
+			// a SIGTERM: the helper that reads it may be dead, and Go ends
+			// a process that writes to a broken pipe on fd 1 or 2.
+			return code
+		}
+	} else {
+		err = shadowExecNginx(dir, status)
+	}
 	kind := shadowError
 	if errors.Is(err, errTooLarge) {
 		kind = shadowTooLarge
 	}
 	fmt.Fprintf(stderr, "nexusd %s shadow-test: %v\n", HelperCommand, err)
+	var reported statusReported
+	if errors.As(err, &reported) {
+		return 1
+	}
 	if _, werr := fmt.Fprintf(status, "%s %s\n", kind, strings.ReplaceAll(err.Error(), "\n", " ")); werr != nil {
 		fmt.Fprintf(stderr, "nexusd %s shadow-test: status: %v\n", HelperCommand, werr)
 	}
 	return 1
+}
+
+// dockerShadowRequested reports whether dir's shadow.json has a docker
+// member. It only selects the path: the docker child reads and checks the
+// whole file itself, and a file this cannot read goes to the host path,
+// whose own read reports the error.
+func dockerShadowRequested(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, shadowInputFile))
+	if err != nil {
+		return false
+	}
+	var peek struct {
+		Docker json.RawMessage `json:"docker"`
+	}
+	if json.Unmarshal(b, &peek) != nil {
+		return false
+	}
+	return len(peek.Docker) > 0 && string(peek.Docker) != "null"
 }
 
 // shadowExecNginx builds the shadow and execs nginx -t over it, in the
@@ -391,7 +467,66 @@ func readShadowInput(dir string) (shadowInput, error) {
 	if err := checkBaseName(in.Name); err != nil {
 		return in, fmt.Errorf("%s: %w", shadowInputFile, err)
 	}
+	if in.Docker != nil {
+		if err := checkDockerShadowInput(*in.Docker); err != nil {
+			return in, fmt.Errorf("%s: docker: %w", shadowInputFile, err)
+		}
+	}
 	return in, nil
+}
+
+// checkDockerShadowInput checks shadow.json's docker member, and that the
+// child holds one open directory per cgroups line, at fds 9 onward.
+func checkDockerShadowInput(d dockerShadowInput) error {
+	switch {
+	case !filepath.IsAbs(d.ContainerIncludeDir) || filepath.Clean(d.ContainerIncludeDir) != d.ContainerIncludeDir:
+		return fmt.Errorf("containerIncludeDir %q is not an absolute, clean path", d.ContainerIncludeDir)
+	case d.CapLast < 0 || d.CapLast > 63:
+		return fmt.Errorf("capLast %d is not between 0 and 63", d.CapLast)
+	case len(d.Cgroups) == 0 || len(d.Cgroups) > shadowMaxCgroups:
+		return fmt.Errorf("cgroups has %d lines, not 1 to %d", len(d.Cgroups), shadowMaxCgroups)
+	case d.AppArmor == "unconfined":
+		return fmt.Errorf("appArmor %q is not a profile to apply: the helper stages it as none", d.AppArmor)
+	case len(d.AppArmor) > shadowMaxAppArmor:
+		return fmt.Errorf("appArmor is %d bytes, more than %d", len(d.AppArmor), shadowMaxAppArmor)
+	case strings.ContainsAny(d.AppArmor, "\x00\n"):
+		return fmt.Errorf("appArmor %q holds a NUL or a newline", d.AppArmor)
+	}
+	for _, line := range d.Cgroups {
+		if err := checkCgroupLine(line); err != nil {
+			return err
+		}
+	}
+	for i, line := range d.Cgroups {
+		fd := shadowCgroupFd + i
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return fmt.Errorf("fd %d, the directory of cgroups line %q, is not open: %w", fd, line, err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return fmt.Errorf("fd %d, the directory of cgroups line %q, is not a directory", fd, line)
+		}
+	}
+	return nil
+}
+
+// checkCgroupLine checks one cgroups line: <n>:<controllers>:<path>, as
+// /proc/<pid>/cgroup has it (cgroups(7)), with path absolute and clean.
+func checkCgroupLine(line string) error {
+	parts := strings.SplitN(line, ":", 3)
+	switch {
+	case strings.ContainsRune(line, 0):
+		return fmt.Errorf("cgroups line %q holds a NUL", line)
+	case len(parts) != 3:
+		return fmt.Errorf("cgroups line %q is not <n>:<controllers>:<path>", line)
+	}
+	if _, err := strconv.ParseUint(parts[0], 10, 32); err != nil {
+		return fmt.Errorf("cgroups line %q: hierarchy %q is not a number", line, parts[0])
+	}
+	if p := parts[2]; !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return fmt.Errorf("cgroups line %q: path %q is not absolute and clean", line, p)
+	}
+	return nil
 }
 
 // checkEmptyDir checks that path is an empty directory, not a symlink.
@@ -553,17 +688,20 @@ func bindSubdir(inc, shadow int, name string, st unix.Stat_t) error {
 	if err := unix.Mkdirat(shadow, name, 0o700); err != nil {
 		return err
 	}
-	if err := unix.Fchownat(shadow, name, int(st.Uid), int(st.Gid), unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return err
-	}
-	if err := unix.Fchmodat(shadow, name, st.Mode&0o7777, 0); err != nil {
-		return err
-	}
-	dst, err := shadowOpenDir(shadow, name, true)
+	// The owner and mode go by the descriptor of the directory just made,
+	// opened without following a symlink: fchmodat follows one, and a name
+	// can be swapped for a link between the mkdir and the chmod.
+	dst, err := shadowOpenDir(shadow, name, false)
 	if err != nil {
 		return err
 	}
 	defer unix.Close(dst)
+	if err := unix.Fchown(dst, int(st.Uid), int(st.Gid)); err != nil {
+		return err
+	}
+	if err := unix.Fchmod(dst, st.Mode&0o7777); err != nil {
+		return err
+	}
 	if err := unix.Mount(fdPath(src), fdPath(dst), "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 		return fmt.Errorf("bind-mount the subdirectory: %w", err)
 	}
@@ -578,8 +716,16 @@ func placeCandidate(path string, shadow int, name string) error {
 		return fmt.Errorf("the candidate: %w", err)
 	}
 	defer src.Close()
+	return placeCandidateFrom(src, shadow, name)
+}
+
+// placeCandidateFrom writes the bytes of the open candidate src, from its
+// current offset, to shadow as name, 0644 and owned 0:0. The docker shadow
+// opens the candidate on the host, before it joins the container (Data
+// Flow 6 step 4.1), so it passes the file, not a path.
+func placeCandidateFrom(src *os.File, shadow int, name string) error {
 	var dfd int
-	err = ignoringEINTR(func() (err error) {
+	err := ignoringEINTR(func() (err error) {
 		dfd, err = unix.Openat(shadow, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 		return err
 	})

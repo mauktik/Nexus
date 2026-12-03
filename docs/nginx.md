@@ -14,16 +14,31 @@ valid. The service name and the include directory come only from
 `/etc/nexus/nexusd.yaml`, and the nginx binary is fixed at `/usr/sbin/nginx`;
 none of them comes from a request.
 
+It can also manage nginx run as one standalone Docker container, with
+`runtime: docker`; see [Running nginx in Docker](#running-nginx-in-docker).
+Each requirement and setting below says whether it applies to the host
+runtime, the docker runtime or both.
+
 Read [Security](#security) before giving anyone `nginx:config`: it is
 potentially root-equivalent.
 
 ## Requirements
 
-- nginx from the distribution's package, with its binary at
+- (host) nginx from the distribution's package, with its binary at
   `/usr/sbin/nginx`. The path is fixed; there is no setting for it.
-- The service known to the init system: `nginx.service` on systemd,
+- (host) The service known to the init system: `nginx.service` on systemd,
   `/etc/init.d/nginx` on OpenRC (Alpine).
-- The include directory, a real directory and not a symlink to one, owned
+- (docker) A rootful Docker Engine answering on the Unix socket
+  `providers.docker.socket` (default `/run/docker.sock`), without
+  user-namespace remapping, and an existing container named by
+  `container.name` that bind-mounts the include directory, with nginx as
+  its main process. See [Running nginx in Docker](#running-nginx-in-docker).
+- (docker) Linux 5.3 or later, for `pidfd_open`: a reload, and an enable,
+  disable or write that reloads, sends nginx's `SIGHUP` only by pidfd. See
+  [Reload with `runtime: docker`](#reload-with-runtime-docker). The
+  shadow test also pins the container's main process by pidfd and needs the
+  new mount API (Linux 5.2 or later), and refuses without them; see [Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
+- (both) The include directory, a real directory and not a symlink to one, owned
   by root and not writable by its group or by others. Whoever can change it
   can swap what the root helper checked for something else, so a directory
   such as a deploy user's is reported `unavailable` (reads included), naming
@@ -32,8 +47,8 @@ potentially root-equivalent.
   that was made group-writable or given to another user after nexusd
   started is refused at once (`dependency-unavailable`, nothing changed)
   and not only at the next capability check.
-- Detached operations available on the host, because every change runs
-  as one.
+- (both) Detached operations available on the host, because every change
+  runs as one.
 
 When one of these is missing the provider reports `unavailable` in
 `nexus capability get`, with the reason, and its operations answer
@@ -41,7 +56,8 @@ When one of these is missing the provider reports `unavailable` in
 
 `nexusd` also runs as root, as installed. The provider does not check this
 up front, but the shadow test (used for whatIf and for writes to disabled
-sites) needs root to make its private mount namespace; without it those
+sites) needs root to make its private mount namespace, and with
+`runtime: docker` to join the container's namespaces; without it those
 operations fail with `dependency-unavailable`. The check is repeated on each call, so installing
 nginx after `nexusd` started is noticed without a restart.
 
@@ -49,17 +65,26 @@ nginx after `nexusd` started is noticed without a restart.
 
 The `providers.nginx` section of `/etc/nexus/nexusd.yaml`:
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `false` | Turns the provider on |
-| `includeDir` | `""` | The include directory, an absolute path. Empty means the distribution's: `/etc/nginx/http.d` on Alpine, `/etc/nginx/conf.d` on every other distribution, including Debian and Ubuntu |
-| `includeSuffix` | `.conf` | The suffix the include glob matches: a dot, then letters or digits |
-| `disabledSuffix` | `.disabled` | Appended to disable a site: a dot, then letters or digits, and must not end in `includeSuffix` |
-| `service` | `nginx` | The init system's service name |
-| `testTimeout` | `30s` | Bound on one `nginx -t` |
-| `stateTimeout` | `30s` | How long start, stop or restart may take to reach the commanded state |
-| `reloadVerifyTimeout` | `15s` | How long nginx may take to show it loaded a new configuration after a reload |
-| `maxConfigBytes` | `262144` (256 KiB) | The largest site file read or written; at most `limits.maxBodyBytes` (default 1 MiB) |
+| Key | Default | Runtime | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | `false` | both | Turns the provider on |
+| `runtime` | `host` | both | `host`: nginx is the init system's service. `docker`: nginx runs in one container, managed through the Docker Engine |
+| `includeDir` | `""` | both | The include directory, an absolute path on the host. Empty means the distribution's: `/etc/nginx/http.d` on Alpine, `/etc/nginx/conf.d` on every other distribution, including Debian and Ubuntu. Required with `runtime: docker`, where it is the host side of the bind mount |
+| `includeSuffix` | `.conf` | both | The suffix the include glob matches: a dot, then letters or digits |
+| `disabledSuffix` | `.disabled` | both | Appended to disable a site: a dot, then letters or digits, and must not end in `includeSuffix` |
+| `service` | `nginx` | host | The init system's service name. Not used with `runtime: docker`, where the service is the container's name |
+| `testTimeout` | `30s` | both | Bound on one `nginx -t` |
+| `stateTimeout` | `30s` | both | How long start, stop or restart may take to reach the commanded state. With `runtime: docker`, use at least `2s` |
+| `reloadVerifyTimeout` | `15s` | both | How long nginx may take to show it loaded a new configuration after a reload |
+| `maxConfigBytes` | `262144` (256 KiB) | both | The largest site file read or written; at most `limits.maxBodyBytes` (default 1 MiB) |
+| `container.name` | `""` | docker | The nginx container's name or ID. Required with `runtime: docker` |
+| `container.includeDir` | `""` | docker | Where `includeDir` is bind-mounted inside the container: an absolute, clean path. Required with `runtime: docker` |
+| `container.nginx` | `/usr/sbin/nginx` | docker | The nginx binary inside the container: an absolute, clean path |
+
+The `container` keys are read, and checked, only with `runtime: docker`,
+and `service` only with `runtime: host`. With `runtime: docker` the Docker
+Engine's socket is the docker provider's `providers.docker.socket`, read
+whether or not that provider is enabled.
 
 Only the distribution decides the default `includeDir`, not the init
 system: Debian booted with OpenRC still uses `/etc/nginx/conf.d`. The
@@ -199,8 +224,10 @@ the default timeouts, one is stopped after at most 240 s.
   with nginx running.
 - **Reload** never starts nginx: a stopped nginx is refused with
   `nginx-not-running` before any operation exists. It runs `nginx -t`, then
-  the init system's reload, then [verifies](#reload-verification) that
-  nginx applied it.
+  the init system's reload (with `runtime: docker`, a `SIGHUP` to the
+  container's nginx master; see
+  [Reload with `runtime: docker`](#reload-with-runtime-docker)), then
+  [verifies](#reload-verification) that nginx applied it.
 
 An invalid configuration fails `nginx-config-invalid` with nothing changed,
 and `testOutput` holds `nginx -t`'s output.
@@ -317,9 +344,11 @@ stale `ifMatch` or an unmanaged site.
 The helper picks the test by the target:
 
 - **An enabled target** (an enabled site, or a new site created enabled)
-  gets a live `nginx -t` after the write, against the host's whole
-  configuration with the new file in place. The rollback undoes the write
-  if it fails.
+  gets a live `nginx -t` after the write, against the whole configuration
+  with the new file in place: the host's, or with `runtime: docker` the
+  container's, by Engine exec (see
+  [The configuration test in the container](#the-configuration-test-in-the-container)).
+  The rollback undoes the write if it fails.
 - **A disabled target, and every `whatIf`,** get a **shadow test**. The
   live include directory never holds the candidate under a name nginx
   includes. The helper starts a child in a private mount namespace of its
@@ -330,6 +359,11 @@ The helper picks the test by the target:
   nothing propagates to the host. A disabled site is therefore checked as
   it would be once enabled.
 
+That is the host runtime's shadow test. It runs the host's own nginx, and
+it is unchanged by docker mode. With `runtime: docker` the shadow test
+runs inside the container instead; see
+[Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
+
 A shadow test needs root with `CAP_SYS_ADMIN` to make the namespace, so
 `nexusd` must run as root, as `install.sh` sets it up; the helper runs as
 root outside the systemd sandbox. The copy is limited to 64 MiB of
@@ -338,6 +372,66 @@ shadow test with `dependency-unavailable`. Shadow tests need Linux.
 
 Test output is capped at 64 KiB in results (`outputTruncated`). The full
 output, up to the operation output cap, is in the operation log.
+
+### Shadow tests with `runtime: docker`
+
+With `runtime: docker` the shadow test runs nginx inside the running
+container, as `docker exec nginx -t` would, without changing anything the
+container's own processes read:
+
+1. The helper inspects the container, pins its main process by pidfd (so
+   that a PID reused after the process exits cannot be read as the
+   container's), opens its namespaces, reads its capability bounding set
+   and its cgroup, checks the pidfd still names the process it started
+   with, and inspects the container again. A container that is stopped, paused or restarting,
+   or that restarted in between, is not tested: `dependency-unavailable`,
+   nothing tested.
+2. It starts a child, a `nexusd` process, that joins the container's
+   mount, network, UTS, IPC and PID namespaces, as `docker exec` does. It
+   does not join the container's user namespace: docker mode is rootful
+   only.
+3. The child makes a private copy of the container's mount namespace, so
+   nothing it mounts reaches the container or the host. It checks that
+   `container.includeDir`, seen from inside the container, is the same
+   directory (device and inode) as `includeDir` on the host. When it is
+   not, the bind mount is not the one configured, and the test fails with
+   `dependency-unavailable`, nothing tested.
+4. It copies the include directory's top level to a tmpfs, as the host
+   test does (with the same 64 MiB limit), places the candidate under the
+   site's enabled name, and mounts the copy over `container.includeDir`.
+   The tmpfs is created detached and attached to the directory the child
+   already opened and checked (`fsopen`, `fsmount` and `move_mount`), and
+   every later step works on descriptors. The only path looked up again
+   after the child holds host-root credentials is its own setup procfs
+   (`/proc/self/fd/...`), which the container cannot rename, unmount or
+   reach; no other path in the container's filesystem is. So a container
+   that renames the directories above
+   `container.includeDir` while the test runs, or swaps one for a symlink,
+   cannot redirect where the child writes. Linux 5.2 or later has the
+   mount calls; on an older kernel the test fails with
+   `dependency-unavailable`, nothing tested, and does not fall back to
+   mounting by path. (Docker mode already needs Linux 5.3 for the reload.)
+5. It enters the container's cgroup, then starts `nginx -t` (the binary at
+   `container.nginx`, with the environment
+   `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `LC_ALL=C`) as its own child.
+   So nginx runs in the container's PID namespace, with the container's
+   own `/proc`, and reads the container's filesystem with the copy in
+   place.
+
+Host names in the configuration, such as a `proxy_pass` to another
+container by name or a `resolver`, are tested as the container sees them:
+nginx resolves them in the container's network namespace, through the
+container's `/etc/resolv.conf` and `/etc/hosts`, so Docker's embedded DNS
+answers on a user-defined network.
+
+The test's nginx is briefly a process of the container, as with
+`docker exec nginx -t`: the container's own processes can see it while it
+runs, and it counts toward the container's limits. The test is bounded by
+`testTimeout`, and a timeout or a cancel kills it. The private namespace,
+and every mount in it, ends with the child. The
+[Security](#the-shadow-test-with-runtime-docker) section says what confines
+the test and what it can reach. Shadow tests need Linux, in docker mode as
+on the host.
 
 ### The pid directory on Alpine
 
@@ -401,6 +495,61 @@ binary while the old master handles the reload. A directive only one of
 the two versions knows can then pass the test and fail the reload, which
 verification reports. Restart nginx after an upgrade.
 
+### Reload with `runtime: docker`
+
+With `runtime: docker` a reload is a `SIGHUP` that the helper, running as
+root on the host, sends to the nginx master it identified, by pidfd
+(`pidfd_open` and `pidfd_send_signal`), after checking that it is still
+that process. The signal is sent from the host, not through the Docker
+Engine: there is no `docker kill` and no exec. It is not a restart: the
+container keeps its start time and restart count, and nginx keeps its open
+connections, as with the init system's reload.
+
+The master is identified as above, with three differences. The main PID is
+the container's main process (`State.Pid`). The exe link is compared with
+`container.nginx`. The PID namespace is the container's PID namespace, read
+from `/proc/<pid>/ns/pid` of that main process and pinned for the whole
+operation, not PID 1's. A master whose real uid is not root is refused:
+rootless Docker and user-namespace remapping are not supported. Then:
+
+1. **The container is checked.** One inspect, just before the signal, must
+   find the container running, not paused, with its main process still the
+   identified master. A paused container is not reloaded: a frozen process
+   would hold the `SIGHUP` until it is unpaused. A container that is
+   restarting, stopped, removed or replaced is not reloaded either.
+2. **The master is checked through the pidfd.** Once the pidfd is open, the
+   process must still be the master identified: the same PID and start
+   time, exe, title, uid and PID namespace. The pidfd names that one
+   process, so a reused PID cannot receive the signal.
+3. **The `SIGHUP` is sent** through the pidfd.
+
+The reload is then [verified](#reload-verification) from `/proc` as on the
+host, with the same verdicts. `initExitCode` is 0 for a delivered `HUP`:
+the kernel accepted the signal. Either the kernel accepted it or nothing was
+sent; a docker reload is never "possibly delivered". When nothing was sent
+(the master exited, it is no longer the process identified, the container
+is paused, restarting, stopped or replaced, the kernel has no pidfd
+support, or a security module refused the signal), the reload fails
+`dependency-unavailable` with "could not run; nothing was reloaded", and
+an enable, disable or write is rolled back as for any reload that could not
+run. A container replaced before the signal is the exception: nothing was
+reloaded, but the new container runs the configuration it started with, so
+the operation ends `outcome-unknown`.
+
+**The restart policy stays in force.** `docker kill -s HUP` goes through
+the Engine, which records it as a manual stop, so under
+`--restart unless-stopped` Docker would no longer restart nginx after it
+exits. A reload by pidfd is invisible to the Engine and nginx handles the
+`SIGHUP` without exiting, so `--restart unless-stopped` (or `always`, or
+`on-failure`) still restarts nginx after a crash, an OOM kill or a reboot,
+as it would with no reload.
+
+**Linux 5.3 or later.** `pidfd_open` arrived in Linux 5.3. On an older
+kernel every docker-mode reload sends nothing and fails
+`dependency-unavailable`, and an enable, disable or write that would reload
+is rolled back. There is no fallback to `kill(2)`, which could reach a
+process that reused the master's PID.
+
 ### What `outcome-unknown` means
 
 `outcome-unknown` is an operation-level problem: the operation acted, but
@@ -418,6 +567,15 @@ nor a definite failure, and it does not retry. For nginx it arises when:
 - a rollback could not be proven: restoring the file failed, `nginx -t`
   failed or could not run on the restored configuration, or the reload
   that followed failed too;
+- with `runtime: docker`, the container was restarted or replaced
+  mid-operation: a container replaced (a new ID, for example by
+  `nexus container update`) while a start, stop or restart waited for its
+  state, or before a reload's `SIGHUP`; or a container restarted while an
+  enable, disable or write verified its reload, so that the rollback's
+  reload could not be sent (within one operation Nexus acts only on the
+  container, and the start of it, that it first identified). A container
+  restarted before anything was changed is refused with
+  `dependency-unavailable` instead;
 - the helper stopped without reporting a result, for example because the
   host rebooted mid-operation.
 
@@ -436,17 +594,240 @@ the result, and `nexus nginxconfig test`. Then, if needed, restore the file
 by hand as root on the host from `previous/content` with the mode and owner
 in `previous/meta.json`, test with `nginx -t`, and reload.
 
+## Running nginx in Docker
+
+With `runtime: docker` the provider manages nginx running as one
+standalone container on the same host as `nexusd`, through the Docker
+Engine, instead of the init system's service. The site files stay on the
+host, in `includeDir`, and the container sees them through a bind mount:
+listing, reading, renaming and writing them works exactly as on the host.
+Nexus never creates, removes, pulls or recreates the container; you run it
+(for example with `docker run` or Compose) and Nexus acts on it.
+
+What works in docker mode:
+
+- Status, the site reads, `nexus nginxconfig test`, start, stop and restart.
+- Reload: a `SIGHUP` that nexusd sends by pidfd to the container's nginx master, then verified; see [Reload with `runtime: docker`](#reload-with-runtime-docker).
+- Enable and disable (`nexus nginxsite start` and `stop`), and writes to an enabled site (`add` and `update`): tested with `nginx -t` inside the running container, reloaded and verified, and rolled back on a failed test or reload, as on the host.
+- `whatIf` and writes to a disabled site: a shadow test inside the running container; see [Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
+
+The live check of all of this on a real Docker host, and its record, are
+in [verification/nginx-docker-live.md](verification/nginx-docker-live.md).
+
+### Docker settings
+
+| Key | Default | With `runtime: docker` |
+| --- | --- | --- |
+| `runtime` | `host` | `docker` |
+| `includeDir` | `""` | Required: the host side of the bind mount, an absolute path. There is no distribution default |
+| `container.name` | `""` | Required: the container's name (an optional leading `/` is ignored) or its ID: 12 to 64 lower-case hex digits (a shorter unique prefix that the Engine resolves also works) |
+| `container.includeDir` | `""` | Required: where `includeDir` appears inside the container, an absolute, clean path |
+| `container.nginx` | `/usr/sbin/nginx` | The nginx binary inside the container, an absolute, clean path. The official image's is the default |
+| `service` | `nginx` | Not used: the service is `container.name` |
+
+`nexusd` reaches the Engine on the Unix socket in
+`providers.docker.socket` (default `/run/docker.sock`), whether or not
+the docker provider is enabled. A TCP or remote Engine is not supported.
+`deploy/nexusd.default.yaml` carries a commented example. A container
+named `nginx` that bind-mounts `/srv/nginx`, holding the whole nginx
+configuration with `nginx.conf`, at `/etc/nginx`:
+
+```sh
+docker run -d --name nginx --restart unless-stopped \
+  -v /srv/nginx:/etc/nginx:ro -p 80:80 nginx
+```
+
+```yaml
+providers:
+  nginx:
+    enabled: true
+    runtime: docker
+    includeDir: /srv/nginx/conf.d          # on the host
+    container:
+      name: nginx
+      includeDir: /etc/nginx/conf.d        # the same directory, in the container
+      # nginx: /usr/sbin/nginx             # the default
+```
+
+`stateTimeout` must be at least `2s` in docker mode: a start or restart
+counts only once nginx has run unrestarted for 1 s (see below), so below
+about 1.25 s even a healthy start cannot be confirmed. No validation rule
+enforces this.
+
+### The bind mount and how coverage is checked
+
+`includeDir` must be the container's `container.includeDir` through a bind
+mount. The capability check finds the container's mount with the longest
+destination that is `container.includeDir` or a parent of it; a mount below
+`container.includeDir` does not count. That mount must be a bind whose host
+source is `includeDir` or a parent of it, with `container.includeDir` at
+the same relative path under its destination. In the example the bind
+`/srv/nginx` -> `/etc/nginx` covers `includeDir: /srv/nginx/conf.d` at
+`container.includeDir: /etc/nginx/conf.d`; a bind of `/srv/nginx/conf.d`
+at `/etc/nginx/conf.d` would too. A read-only bind is accepted: Nexus
+writes on the host side. **Bind it read-only (`:ro`).** A read-write bind
+is accepted too, with a warning in the nexusd log (once per bind), as is any
+other read-write bind of the host `includeDir` or of a directory above it
+(for example `-v /srv/nginx:/data`), even when the include bind itself is
+read-only. The container's root, which is uid 0 with no user namespace, can then create,
+replace and change files in the host `includeDir`. The root-only check on
+the host's directory cannot see that, and it gives a compromised container
+control of the file names, contents and modes that Nexus later lists,
+backs up, restores and copies into a shadow test. Paths are compared as written, after cleaning,
+without resolving symlinks. A named volume, a tmpfs or a configuration
+baked into the image is not covered, and the provider reports
+`unavailable`, naming both directories and listing the container's bind
+mounts.
+
+The host `includeDir` must pass the same ownership and mode checks as on
+the host runtime (see [Requirements](#requirements)).
+
+### Capability check
+
+`nexus capability get` reports the provider `available` only when, in
+this order: the Engine answers on the socket; it is neither rootless nor
+running with user-namespace remapping; the container exists, its state is
+one Nexus recognizes (paused is accepted), and its `UsernsMode` is unset
+or `host`; a bind mount covers the include directory; the host
+`includeDir` passes its checks; detached operations can run; and, when the
+container is running, `container.nginx` is an executable regular file in
+it, checked by the Engine without running anything. A stopped container
+skips that last check. Every failure names its reason. Each read and each
+check resolves `container.name` again, so a recreated container is picked
+up without restarting `nexusd`.
+
+### Status
+
+`nexus nginx get` reports the container as the service:
+
+```
+initSystem: docker
+service: nginx
+```
+
+`state` maps the container's Docker state:
+
+| Docker state | `state` |
+| --- | --- |
+| `running` | `running` |
+| `paused`, or running and paused | `unknown` |
+| `created`, or `exited` with code 0 and not OOM-killed | `stopped` |
+| `exited` otherwise, or `dead` | `failed` |
+| `restarting` | `starting` |
+| `removing` | `stopping` |
+
+`since` is the container's start time while it is running or starting,
+and its finish time otherwise. `mainPid` is the container's main process,
+nginx's master, as the host sees it. `version` comes from `nginx -v` run
+in the container, cached for the binary; a stopped container with nothing
+cached reports an empty version.
+
+### Lifecycle on the container
+
+Start, stop and restart act on the container through the Engine; the
+host's init system is never used. An operation fixes the container's ID
+when it first looks at it, and acts on that container only: one removed or
+replaced while the operation waits for its state ends the operation
+`outcome-unknown`.
+
+- **Start** leaves a running container alone (`changed: false`). Otherwise
+  it starts the container without testing first, because `nginx -t` runs
+  only inside a running container: `testOutput` is empty and the
+  operation log says why. It succeeds once nginx has run unrestarted for
+  1 s: two looks at least 1 s apart that find the container running with
+  the same start time and restart count. A healthy start reports success
+  about 1 to 1.25 s after nginx is first seen running. An nginx that exits
+  on an invalid configuration leaves the container `failed`, or
+  restarting under a restart policy, and the operation fails with the
+  container's last log lines: up to 50 in the operation log, and the
+  latest that fit in the detail. **Treat those lines as untrusted.** For
+  the official image they are nginx's access and error logs, which hold
+  request lines and headers that any internet client chose, and the
+  container may print secrets. The operation's description says so, and
+  control characters in them are shown as `\xNN` escapes. The same applies
+  to a failed stop or restart.
+- **Stop** stops the container. The stop grace, how long nginx has to exit
+  before the Engine kills it, is the container's own `StopTimeout`
+  (Docker's 10 s when unset), capped at three quarters of `stateTimeout`
+  so the kill lands within it: 10 s with the defaults, and 22 s for a
+  `StopTimeout` of 60 with `stateTimeout: 30s`. The grace and its inputs
+  are in the operation log. A container that is already stopped, or has
+  exited and is `failed`, succeeds with `changed: false` and no Engine
+  call.
+- **Restart** of a running container runs `nginx -t` inside it first, so
+  an invalid configuration never takes it down, then restarts it with the
+  same stop grace and the same 1 s rule as start. A container that is not
+  running is started instead, untested, as start does.
+
+### The configuration test in the container
+
+`nginx -t` (and `nginx -v` for the version) run inside the running
+container by Docker Engine exec: the argument list is `container.nginx`
+and `-t`, as user 0, in `/`, with no terminal and no input. The
+environment is reduced to `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and
+`LC_ALL=C`: every other variable the container sets is unset for the
+exec. The exit status comes from the Engine, the output is capped as on
+the host, and the test is bounded by `testTimeout`. In an operation, an
+exec that outlives it is killed only once its process is proven to be that
+exec (its PID namespace, binary and command line); otherwise it is left
+and logged.
+Nothing but `nginx -t` and `nginx -v` ever runs in the container. The
+shadow test's `nginx -t` is started differently; see
+[Shadow tests with `runtime: docker`](#shadow-tests-with-runtime-docker).
+
+### When the container is not running
+
+A change is never applied untested, and the test needs the running
+container:
+
+| Operation | Container not running |
+| --- | --- |
+| Start, restart | Started without the test, as above |
+| Stop | Succeeds with `changed: false` when stopped |
+| Configuration test | `nginx-not-running` inside the operation, nothing tested |
+| Reload | `nginx-not-running` (422) before any operation exists; a paused container is refused too |
+| Enable, disable, add, update | `dependency-unavailable`, nothing changed |
+| `whatIf` | `nginx-not-running` inside the operation, with `state`; nothing tested |
+
+### Unsupported setups
+
+These are not supported, and the provider reports them rather than
+guessing:
+
+- **Rootless Docker and userns-remap.** An Engine running rootless or
+  with user-namespace remapping, or a container with a `UsernsMode` other
+  than `host`, makes the provider `unavailable`: "rootless Docker and
+  user-namespace remapping are not supported".
+- **Images where nginx is not PID 1.** Nexus treats the container's main
+  process as nginx's master. An image that runs nginx under a shell,
+  `tini` (`docker run --init`) or a supervisor is not supported. The
+  official image runs nginx itself as the main process.
+- **More than one nginx container,** containers on a remote Engine,
+  `nexusd` itself in a container, Podman, Kubernetes and Swarm.
+
+### The docker provider acts on the same container
+
+The docker provider (`nexus container stop`, `restart`, `update` and
+`remove`) can act on the nginx container at the same time as an nginx
+operation, in its own queue. There is no exclusion between the two. An
+nginx operation that then finds the container stopped, restarted or
+recreated (an update recreates it with a new ID) reports what it saw, for
+example `outcome-unknown` when the container was replaced mid-operation,
+and never acts on the new container. Manage the nginx container through
+`nexus nginx` while an nginx operation may run, and use `nexus container`
+on it only when none is queued or running.
+
 ## Problem types
 
 | Problem | Status | When |
 | --- | --- | --- |
 | `nginx-config-invalid` | 422, or inside the operation | `nginx -t` failed. Carries `testOutput`, and `rolledBack` when a change was undone |
 | `nginx-config-unmanaged` | 422 | The site is a symlink, not a regular file, not owned by root, has an invalid name, or is in conflict. Carries `reason` and `fileName` |
-| `nginx-not-running` | 422 | A reload of a stopped nginx. Carries `state` |
+| `nginx-not-running` | 422, or inside the operation | A reload of a stopped nginx. With `runtime: docker`: a reload of a container that is not running (paused included), and inside the operation a configuration test or a `whatIf` of one. Carries `state` |
 | `nginx-reload-failed` | Inside the operation | A reload was rejected or the master exited. Carries `observed`, `rolledBack`, `rollbackReload` and `testOutput` |
 | `conflict` | 409 | `add` or `ifMatch: none` of an existing site, or a stale `ifMatch` |
 | `validation-failed` | 422 | A bad name, content that is not UTF-8, holds a NUL or is too large, or `enabled` on an existing site |
-| `dependency-unavailable` | Inside the operation | A test or an init system call could not run or timed out, a shadow test could not run, nginx's master could not be identified, or nginx did not reach the commanded state. The detail says what, if anything, was changed or rolled back |
+| `dependency-unavailable` | Inside the operation | A test or an init system call could not run or timed out, a shadow test could not run, nginx's master could not be identified, or nginx did not reach the commanded state. With `runtime: docker`, also a change while the container is not running, and a shadow test of a container with an SELinux label. The detail says what, if anything, was changed or rolled back |
 | `outcome-unknown` | Inside the operation | See [above](#what-outcome-unknown-means) |
 
 The [API reference](api.md#schemas) has each problem's schema.
@@ -526,3 +907,99 @@ returned operation with `get_operation`.
   renames and service changes run in the detached helper
   (`nexus-op-<id>`), as root, outside the sandbox. On OpenRC there is no
   sandbox at all.
+
+### The shadow test with `runtime: docker`
+
+A `whatIf`, and a write to a disabled site, run a
+[shadow test inside the container](#shadow-tests-with-runtime-docker). The
+binary it runs comes from the container, so this is what that test can
+reach.
+
+#### How it runs
+
+The shadow test runs the binary at `container.nginx`, from the container's
+current filesystem, writable layer included, as uid 0 in the init user
+namespace: docker mode is rootful only. It runs in the container's mount
+(a private copy), network, UTS, IPC and PID namespaces and in the
+container's cgroup. It has the container's capability bounding set,
+`no_new_privs`, and the container's AppArmor profile when it has one. It
+does not run under Docker's seccomp profile: a fixed deny filter is
+applied instead.
+
+#### What confines it
+
+These are the same as `docker exec`:
+
+- signals reach only the container's own processes;
+- System V IPC and POSIX message queues are the container's;
+- `/proc` is the container's own, with Docker's masked and read-only
+  paths, and lists only the container's processes;
+- the container's device rules, pids limit and memory limit apply, so a
+  host block device node cannot be opened even when the container can
+  make one;
+- it never holds a capability the container lacks.
+
+Beyond `docker exec`:
+
+- `no_new_privs` is always set;
+- the filter denies the kernel keyring calls (`keyctl`, `add_key`,
+  `request_key`), new namespaces (`unshare` and `clone` with namespace
+  flags, and `clone3`), `userfaultfd`, `perf_event_open`, `bpf`,
+  `io_uring` and non-default `personality` values, even where the
+  container's own profile would allow them;
+- no host file descriptor crosses: only stdin, stdout and stderr.
+
+#### What remains
+
+1. **seccomp.** The container's own seccomp profile is not applied.
+   Docker's default profile is an allowlist, and the syscalls it omits
+   that the filter does not deny stay reachable, as far as the container's
+   capabilities allow. Most of them need a capability a default container
+   lacks, are obsolete, or affect only the calling process. A container
+   with a stricter custom profile (`--security-opt seccomp=…`) gets only
+   the filter. A container run `seccomp=unconfined` gets the filter, which
+   is stricter.
+2. **SELinux.** Containers with an SELinux label are refused: the test
+   fails with `dependency-unavailable`, nothing tested.
+3. **AppArmor.** It is applied only when the container has a profile, and
+   the test fails if that profile is not loaded.
+4. **cgroup namespace.** It is not joined, so the test's nginx reads its
+   cgroup as the host's path for the container's cgroup.
+5. **Parentage.** The test's nginx is the child of a host-namespace
+   `nexusd` process, and it has no death signal of its own: Go cannot give
+   one to a child born in another PID namespace. While the operation's
+   helper runs, every end of the test kills nginx's process group, so
+   nothing outlives the test. That includes a timeout, a cancel, and the
+   `nexusd` child dying. If the helper itself is killed without a
+   `SIGTERM` (`SIGKILL`, the OOM killer, a crash), its `nexusd` child
+   receives `SIGTERM` as its death signal, kills the test's nginx, reaps
+   it, and exits. The test's nginx outlives the test only when both
+   `nexusd` processes die without that handler running: both killed by
+   `SIGKILL` at once, the OOM killer taking both, or a kill of the whole
+   process tree. It then runs to its own end. It stays in the container's
+   PID namespace and cgroup, under the container's limits, and the
+   container's stop kills it. The host's init reaps it, not the
+   container's init, and inside the container its parent PID reads 0.
+6. **Visibility.** While the test runs, the container's root processes
+   can see the test's nginx, its `/proc/<pid>/root` (the candidate and the
+   include-directory copy) and its memory, as they can see a
+   `docker exec nginx -t`: all of it is visible inside the container. For
+   a `whatIf` that is never applied, the candidate's content is exposed to
+   the container for the length of the test.
+7. **Cgroup membership of the helper's child.** The `nexusd` child that
+   starts the test's nginx moves into the container's cgroup first. Its
+   threads count toward the container's pids limit and its later memory
+   toward the memory limit, and stopping the container kills it, which
+   ends the test as "could not run".
+
+#### The trust it needs
+
+So the trust a docker shadow test needs is the container's own. A
+compromised container, or a replaced binary in its writable layer, reaches
+through a `whatIf` only what its own root processes reach. The exceptions
+are item 1's seccomp gap and item 6's sight of a candidate that might
+never be applied. It cannot signal host processes, use host IPC or
+keyrings, open host block devices, or escape its limits.
+
+With the host runtime the shadow test is unchanged: it runs the host's own
+nginx at `/usr/sbin/nginx`, in a private mount namespace on the host.

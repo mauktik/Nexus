@@ -318,6 +318,11 @@ func runWrite(ctx context.Context, e env, in helperInput) (any, *helperError) {
 	if perr != nil {
 		return nil, unchangedFailure(perr)
 	}
+	if e.docker != nil {
+		if herr := dockerWriteGate(ctx, e, in, tg.enabled); herr != nil {
+			return nil, herr
+		}
+	}
 	sum := sha256.Sum256(content)
 	say(e.out, "content: %d bytes, sha256 %s", len(content), hex.EncodeToString(sum[:]))
 	w := &write{e: e, in: in, dirfd: dirfd, name: in.Name, target: tg, content: content,
@@ -327,6 +332,22 @@ func runWrite(ctx context.Context, e env, in helperInput) (any, *helperError) {
 		return w.whatIf(ctx)
 	}
 	return w.run(ctx)
+}
+
+// dockerWriteGate is runWrite's docker branch, before the backup (OQ-1,
+// FR-12). A whatIf or a write to a disabled site is shadow-tested inside
+// the container (WI 5.3), so it needs a running container; a write to an
+// enabled site needs reload verification (WI 4.2), and its
+// stopped-container refusal follows resolveMaster. Both phase gates have
+// lifted: dockerGate refuses nothing.
+func dockerWriteGate(ctx context.Context, e env, in helperInput, enabled bool) *helperError {
+	if in.WhatIf || !enabled {
+		if herr := dockerGate(e, "shadow"); herr != nil {
+			return herr
+		}
+		return requireRunning(ctx, e, in, in.WhatIf)
+	}
+	return dockerGate(e, "reload")
 }
 
 // unchangedFailure is the helper's failure for p, a refusal before any
@@ -384,6 +405,9 @@ func (w *write) run(ctx context.Context) (any, *helperError) {
 		var herr *helperError
 		running, m, st, herr = resolveMaster(ctx, e, w.in)
 		if herr != nil {
+			return nil, herr
+		}
+		if herr := refuseStoppedChange(e, w.in, running, st); herr != nil {
 			return nil, herr
 		}
 	}
